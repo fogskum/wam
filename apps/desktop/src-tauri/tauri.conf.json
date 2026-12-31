@@ -1,0 +1,30 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "WoW Add-on Manager",
+  "version": "0.1.0",
+  "identifier": "com.wowaddonmanager.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev --workspace apps/desktop",
+    "beforeBuildCommand": "npm run build --workspace apps/desktop",
+    "devUrl": "http://localhost:5173",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "WoW Add-on Manager",
+        "width": 1180,
+        "height": 760,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["appimage"],
+    "icon": ["icons/icon.png"]
+  }
+}
