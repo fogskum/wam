@@ -281,4 +281,220 @@ describe('add-on layout', () => {
     });
     expect(container.textContent).toContain('Example');
   });
+
+  it('lets the user configure a CurseForge key without retaining the value', async () => {
+    invoke.mockImplementation((command: string) => {
+      if (command === 'has_curseforge_api_key') return Promise.resolve(false);
+      if (command === 'list_addons' || command === 'list_managed_packages' || command === 'list_addon_operations') {
+        return Promise.resolve([]);
+      }
+      return Promise.resolve();
+    });
+
+    await act(async () => { button('Discover').click(); });
+    expect(container.textContent).toContain('Add your CurseForge API key');
+    const keyInput = container.querySelector<HTMLInputElement>('#curseforge-api-key');
+    expect(keyInput?.type).toBe('password');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(keyInput, 'secret-key-value');
+      keyInput?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { button('Save key').click(); });
+
+    expect(invoke).toHaveBeenCalledWith('set_curseforge_api_key', { apiKey: 'secret-key-value' });
+    expect(keyInput?.value).toBe('');
+    expect(container.textContent).toContain('A key is configured securely by the app.');
+    expect(container.textContent).not.toContain('secret-key-value');
+  });
+
+  it('shows CurseForge search results, release metadata, and the empty state', async () => {
+    invoke.mockImplementation((command: string) => {
+      if (command === 'has_curseforge_api_key') return Promise.resolve(true);
+      if (command === 'search_remote_addons') {
+        return Promise.resolve([{
+          provider: 'CurseForge', id: '42', name: 'Raid Helper', summary: 'Raid planning tools',
+          websiteUrl: 'https://example.invalid/addon',
+        }]);
+      }
+      if (command === 'list_remote_releases') {
+        return Promise.resolve([{
+          id: 'release-1', displayName: '1.2.0', fileName: 'RaidHelper.zip',
+          releaseType: 'Release', gameVersions: ['11.0.2'], available: true,
+        }]);
+      }
+      if (command === 'list_addons' || command === 'list_managed_packages' || command === 'list_addon_operations') {
+        return Promise.resolve([]);
+      }
+      return Promise.resolve();
+    });
+
+    await act(async () => { button('Discover').click(); });
+    const search = container.querySelector<HTMLInputElement>('#remote-addon-search');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(search, 'raid');
+      search?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { button('Search').click(); });
+    expect(invoke).toHaveBeenCalledWith('search_remote_addons', { query: 'raid' });
+    expect(container.textContent).toContain('Raid Helper');
+    expect(container.textContent).toContain('CurseForge');
+    expect(container.textContent).toContain('Raid planning tools');
+
+    await act(async () => { button('View releases').click(); });
+    expect(invoke).toHaveBeenCalledWith('list_remote_releases', { provider: 'CurseForge', addonId: '42' });
+    expect(container.textContent).toContain('Reported game versions: 11.0.2');
+    expect(container.textContent).toContain('compatibility with the selected game flavour is not verified');
+    expect(container.textContent).toContain('RaidHelper.zip');
+
+    invoke.mockImplementation((command: string) => {
+      if (command === 'has_curseforge_api_key') return Promise.resolve(true);
+      if (command === 'search_remote_addons') return Promise.resolve([]);
+      if (command === 'list_addons' || command === 'list_managed_packages' || command === 'list_addon_operations') {
+        return Promise.resolve([]);
+      }
+      return Promise.resolve();
+    });
+    await act(async () => { button('Search').click(); });
+    expect(container.textContent).toContain('No add-ons found. Try a different search.');
+  });
+
+  it('reports remote search failures accessibly', async () => {
+    invoke.mockImplementation((command: string) => {
+      if (command === 'has_curseforge_api_key') return Promise.resolve(false);
+      if (command === 'search_remote_addons') return Promise.reject('CurseForge key unavailable');
+      if (command === 'list_addons' || command === 'list_managed_packages' || command === 'list_addon_operations') {
+        return Promise.resolve([]);
+      }
+      return Promise.resolve();
+    });
+    await act(async () => { button('Discover').click(); });
+    const search = container.querySelector<HTMLInputElement>('#remote-addon-search');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(search, 'something');
+      search?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { button('Search').click(); });
+
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('Search failed: CurseForge key unavailable');
+  });
+
+  it('shows release availability without offering remote installation', async () => {
+    invoke.mockImplementation((command: string) => {
+      if (command === 'has_curseforge_api_key') return Promise.resolve(true);
+      if (command === 'search_remote_addons') {
+        return Promise.resolve([{ provider: 'CurseForge', id: '42', name: 'Raid Helper', summary: '', websiteUrl: null }]);
+      }
+      if (command === 'list_remote_releases') {
+        return Promise.resolve([
+          { id: 'old', displayName: 'Old build', fileName: 'old.zip', releaseType: 'Release', gameVersions: [], available: false },
+          { id: 'current', displayName: 'Current build', fileName: 'current.zip', releaseType: 'Release', gameVersions: ['11.0.2'], available: true },
+        ]);
+      }
+      return Promise.resolve([]);
+    });
+
+    await act(async () => { button('Discover').click(); });
+    const search = container.querySelector<HTMLInputElement>('#remote-addon-search');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(search, 'raid');
+      search?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { button('Search').click(); });
+    await act(async () => { button('View releases').click(); });
+
+    expect(container.textContent).toContain('Download availability not confirmed');
+    expect(container.textContent).toContain('Remote installation is not available yet.');
+    expect(Array.from(container.querySelectorAll('button')).some((element) => element.textContent === 'Install selected release')).toBe(false);
+    expect(invoke).not.toHaveBeenCalledWith('install_remote_release', expect.anything());
+  });
+
+  it('ignores stale remote search responses', async () => {
+    let resolveFirst: ((value: unknown) => void) | undefined;
+    let searchCalls = 0;
+    invoke.mockImplementation((command: string, args?: { query?: string }) => {
+      if (command === 'has_curseforge_api_key') return Promise.resolve(true);
+      if (command === 'search_remote_addons') {
+        searchCalls += 1;
+        if (searchCalls === 1) return new Promise((resolve) => { resolveFirst = resolve; });
+        return Promise.resolve([{ provider: 'CurseForge', id: 'new', name: `Result ${args?.query}`, summary: '', websiteUrl: null }]);
+      }
+      if (command === 'list_addons' || command === 'list_managed_packages' || command === 'list_addon_operations') {
+        return Promise.resolve([]);
+      }
+      return Promise.resolve();
+    });
+
+    await act(async () => { button('Discover').click(); });
+    const search = container.querySelector<HTMLInputElement>('#remote-addon-search');
+    const submitQuery = async (value: string) => {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(search, value);
+        search?.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => { button(searchCalls === 0 ? 'Search' : 'Search again').click(); });
+    };
+    await submitQuery('first');
+    await submitQuery('second');
+    await act(async () => { resolveFirst?.([{ provider: 'CurseForge', id: 'old', name: 'Stale Result', summary: '', websiteUrl: null }]); });
+
+    expect(container.textContent).toContain('Result second');
+    expect(container.textContent).not.toContain('Stale Result');
+  });
+
+  it('does not replace a newly saved key status with an earlier status check', async () => {
+    let resolveStatus: ((value: boolean) => void) | undefined;
+    invoke.mockImplementation((command: string) => {
+      if (command === 'has_curseforge_api_key') return new Promise((resolve) => { resolveStatus = resolve; });
+      return Promise.resolve([]);
+    });
+    await act(async () => { button('Discover').click(); });
+    const keyInput = container.querySelector<HTMLInputElement>('#curseforge-api-key');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(keyInput, 'secret-key-value');
+      keyInput?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { button('Save key').click(); });
+    await act(async () => { resolveStatus?.(false); });
+    expect(container.textContent).toContain('A key is configured securely by the app.');
+  });
+
+  it('finishes loading releases when the selected installation changes', async () => {
+    let resolveReleases: ((value: unknown) => void) | undefined;
+    invoke.mockImplementation((command: string) => {
+      if (command === 'list_installations') return Promise.resolve([
+        { id: 'game', name: 'WoW', addonsPath: '/AddOns', lastScannedAt: null },
+        { id: 'other', name: 'Classic', addonsPath: '/Classic/AddOns', lastScannedAt: null },
+      ]);
+      if (command === 'has_curseforge_api_key') return Promise.resolve(true);
+      if (command === 'search_remote_addons') return Promise.resolve([
+        { provider: 'CurseForge', id: '42', name: 'Raid Helper', summary: '', websiteUrl: null },
+      ]);
+      if (command === 'list_remote_releases') return new Promise((resolve) => { resolveReleases = resolve; });
+      return Promise.resolve([]);
+    });
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    await act(async () => { root.render(<App />); });
+    await act(async () => { button('Discover').click(); });
+    const search = container.querySelector<HTMLInputElement>('#remote-addon-search');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(search, 'raid');
+      search?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { button('Search').click(); });
+    await act(async () => { button('View releases').click(); });
+    const installation = container.querySelector<HTMLSelectElement>('select');
+    await act(async () => {
+      if (!installation) throw new Error('Installation selector not found');
+      installation.value = 'other';
+      installation.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => {
+      resolveReleases?.([{ id: '1', displayName: '1.0', fileName: 'raid.zip', releaseType: 'Release', gameVersions: [], available: true }]);
+    });
+
+    expect(container.textContent).not.toContain('Loading releases');
+    expect(container.textContent).toContain('raid.zip');
+    expect(container.textContent).toContain('Remote installation is not available yet.');
+  });
 });

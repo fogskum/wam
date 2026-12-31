@@ -37,6 +37,23 @@ interface ManagedPackage {
   backupPath: string | null;
 }
 
+interface RemoteAddon {
+  provider: string;
+  id: string;
+  name: string;
+  summary: string;
+  websiteUrl: string | null;
+}
+
+interface RemoteRelease {
+  id: string;
+  displayName: string;
+  fileName: string;
+  releaseType: string;
+  gameVersions: string[];
+  available: boolean;
+}
+
 interface AddonOperation {
   id: string;
   installationId: string;
@@ -54,12 +71,12 @@ type InstallationNameForm =
   | { mode: 'rename'; installationId: string };
 
 export default function App() {
+  const [page, setPage] = useState<'addons' | 'discover' | 'activity'>('addons');
   const [installations, setInstallations] = useState<Installation[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [addons, setAddons] = useState<AddonFolder[]>([]);
   const [packages, setPackages] = useState<ManagedPackage[]>([]);
   const [operations, setOperations] = useState<AddonOperation[]>([]);
-  const [activityView, setActivityView] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [layout, setLayout] = useState<'grid' | 'list'>('grid');
   const [addonSearch, setAddonSearch] = useState('');
@@ -67,10 +84,25 @@ export default function App() {
   const [installationName, setInstallationName] = useState('');
   const [nameError, setNameError] = useState<{ message: string; invalidName: boolean } | null>(null);
   const [savingName, setSavingName] = useState(false);
+  const [hasCurseForgeKey, setHasCurseForgeKey] = useState<boolean | null>(null);
+  const [keyCheckError, setKeyCheckError] = useState<string | null>(null);
+  const [curseForgeKey, setCurseForgeKey] = useState('');
+  const [savingKey, setSavingKey] = useState(false);
+  const [remoteQuery, setRemoteQuery] = useState('');
+  const [remoteResults, setRemoteResults] = useState<RemoteAddon[]>([]);
+  const [searchState, setSearchState] = useState<'idle' | 'loading' | 'loaded'>('idle');
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [selectedRemoteAddon, setSelectedRemoteAddon] = useState<RemoteAddon | null>(null);
+  const [remoteReleases, setRemoteReleases] = useState<RemoteRelease[]>([]);
+  const [releaseState, setReleaseState] = useState<'idle' | 'loading' | 'loaded'>('idle');
+  const [releaseError, setReleaseError] = useState<string | null>(null);
   const addButtonRef = useRef<HTMLButtonElement>(null);
   const renameButtonRef = useRef<HTMLButtonElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
   const focusAfterClose = useRef<InstallationNameForm['mode'] | null>(null);
+  const searchRequest = useRef(0);
+  const releaseRequest = useRef(0);
+  const keyCheckRequest = useRef(0);
   const searchTerm = addonSearch.trim().toLowerCase();
   const filteredAddons = addons.filter((addon) => {
     if (!searchTerm) return true;
@@ -127,6 +159,71 @@ export default function App() {
     const nextOperations = await invoke<AddonOperation[]>('list_addon_operations', { installationId: selectedId });
     setPackages(Array.isArray(nextPackages) ? nextPackages : []);
     setOperations(Array.isArray(nextOperations) ? nextOperations : []);
+  }
+
+  async function saveCurseForgeKey(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (savingKey || !curseForgeKey.trim()) return;
+    keyCheckRequest.current += 1;
+    setSavingKey(true);
+    setKeyCheckError(null);
+    try {
+      await invoke('set_curseforge_api_key', { apiKey: curseForgeKey });
+      setCurseForgeKey('');
+      setHasCurseForgeKey(true);
+    } catch (cause) {
+      setKeyCheckError(String(cause));
+    } finally {
+      setSavingKey(false);
+    }
+  }
+
+  async function searchRemoteAddons(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const query = remoteQuery.trim();
+    if (!query) return;
+    const requestId = ++searchRequest.current;
+    releaseRequest.current += 1;
+    setSearchState('loading');
+    setSearchError(null);
+    setRemoteResults([]);
+    setSelectedRemoteAddon(null);
+    setRemoteReleases([]);
+    setReleaseState('idle');
+    setReleaseError(null);
+    try {
+      const results = await invoke<RemoteAddon[]>('search_remote_addons', { query });
+      if (requestId !== searchRequest.current) return;
+      if (!Array.isArray(results)) throw new Error('Invalid search response.');
+      setRemoteResults(results);
+      setSearchState('loaded');
+    } catch (cause) {
+      if (requestId !== searchRequest.current) return;
+      setSearchError(String(cause));
+      setSearchState('loaded');
+    }
+  }
+
+  async function selectRemoteAddon(addon: RemoteAddon) {
+    setSelectedRemoteAddon(addon);
+    setRemoteReleases([]);
+    setReleaseError(null);
+    setReleaseState('loading');
+    const requestId = ++releaseRequest.current;
+    try {
+      const releases = await invoke<RemoteRelease[]>('list_remote_releases', {
+        provider: addon.provider,
+        addonId: addon.id,
+      });
+      if (requestId !== releaseRequest.current) return;
+      if (!Array.isArray(releases)) throw new Error('Invalid release response.');
+      setRemoteReleases(releases);
+      setReleaseState('loaded');
+    } catch (cause) {
+      if (requestId !== releaseRequest.current) return;
+      setReleaseError(String(cause));
+      setReleaseState('loaded');
+    }
   }
 
   async function installLocalZip() {
@@ -291,6 +388,24 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (page !== 'discover') return;
+    let active = true;
+    const requestId = ++keyCheckRequest.current;
+    setKeyCheckError(null);
+    invoke<boolean>('has_curseforge_api_key')
+      .then((configured) => {
+        if (active && requestId === keyCheckRequest.current) setHasCurseForgeKey(configured);
+      })
+      .catch((cause) => {
+        if (active && requestId === keyCheckRequest.current) {
+          setHasCurseForgeKey(null);
+          setKeyCheckError(String(cause));
+        }
+      });
+    return () => { active = false; };
+  }, [page]);
+
+  useEffect(() => {
     if (!selectedId) {
       setAddons([]);
       setPackages([]);
@@ -313,10 +428,10 @@ export default function App() {
       <aside className="sidebar">
         <div className="brand">WAM</div>
         <nav aria-label="Primary navigation">
-          <button className={`nav-item${activityView ? '' : ' active'}`} onClick={() => setActivityView(false)}>My Add-ons</button>
-          <button className="nav-item" disabled>Discover</button>
+          <button className={`nav-item${page === 'addons' ? ' active' : ''}`} aria-current={page === 'addons' ? 'page' : undefined} onClick={() => setPage('addons')}>My Add-ons</button>
+          <button className={`nav-item${page === 'discover' ? ' active' : ''}`} aria-current={page === 'discover' ? 'page' : undefined} onClick={() => setPage('discover')}>Discover</button>
           <button className="nav-item" disabled>Profiles</button>
-          <button className={`nav-item${activityView ? ' active' : ''}`} onClick={() => setActivityView(true)}>Activity</button>
+          <button className={`nav-item${page === 'activity' ? ' active' : ''}`} aria-current={page === 'activity' ? 'page' : undefined} onClick={() => setPage('activity')}>Activity</button>
         </nav>
         <button ref={addButtonRef} className="secondary-button" onClick={chooseFolder} disabled={!!nameForm}>Add installation</button>
       </aside>
@@ -360,7 +475,111 @@ export default function App() {
             </div>
           </form>
         )}
-        {activityView ? (
+        {page === 'discover' ? (
+          <section className="discover-panel" aria-labelledby="discover-title">
+            <header className="discover-heading">
+              <div>
+                <h1 id="discover-title">Discover add-ons</h1>
+                <p>Search CurseForge add-ons and view their releases. Remote installation is not available yet.</p>
+              </div>
+              <span className="provider-badge">CurseForge</span>
+            </header>
+
+            <section className="key-setup" aria-labelledby="curseforge-key-title">
+              <div className="key-setup-copy">
+                <h2 id="curseforge-key-title">CurseForge API key</h2>
+                <p>
+                  {hasCurseForgeKey === true
+                    ? 'A key is configured securely by the app.'
+                    : 'Add your CurseForge API key to enable provider searches. The key is sent to the app for secure storage and is not saved in this interface.'}
+                </p>
+                {hasCurseForgeKey === null && !keyCheckError && <span role="status">Checking key setup…</span>}
+              </div>
+              <form className="key-setup-form" onSubmit={saveCurseForgeKey}>
+                <label htmlFor="curseforge-api-key">CurseForge API key</label>
+                <input
+                  id="curseforge-api-key"
+                  type="password"
+                  autoComplete="new-password"
+                  value={curseForgeKey}
+                  onChange={(event) => setCurseForgeKey(event.target.value)}
+                  disabled={savingKey}
+                  aria-describedby={keyCheckError ? 'curseforge-key-error' : undefined}
+                />
+                {keyCheckError && <span id="curseforge-key-error" className="discover-error" role="alert">{keyCheckError}</span>}
+                <button className="primary-button" type="submit" disabled={savingKey || !curseForgeKey.trim()}>
+                  {savingKey ? 'Saving key…' : 'Save key'}
+                </button>
+              </form>
+            </section>
+
+            <form className="remote-search-form" onSubmit={searchRemoteAddons}>
+              <label htmlFor="remote-addon-search">Search CurseForge add-ons</label>
+              <div className="remote-search-controls">
+                <input
+                  id="remote-addon-search"
+                  type="search"
+                  value={remoteQuery}
+                  onChange={(event) => setRemoteQuery(event.target.value)}
+                  placeholder="Search add-on names"
+                />
+                <button className="primary-button" type="submit" disabled={!remoteQuery.trim()}>
+                  {searchState === 'loading' ? 'Search again' : 'Search'}
+                </button>
+              </div>
+              {searchError && <p className="discover-error" role="alert">Search failed: {searchError}</p>}
+              {searchState === 'loading' && <p className="discover-status" role="status">Searching CurseForge…</p>}
+              {searchState === 'loaded' && !searchError && remoteResults.length === 0 && (
+                <p className="discover-empty" role="status">No add-ons found. Try a different search.</p>
+              )}
+            </form>
+
+            {remoteResults.length > 0 && (
+              <div className="discover-results" aria-label="Search results">
+                {remoteResults.map((addon) => (
+                  <article className={`remote-addon-card${selectedRemoteAddon?.id === addon.id && selectedRemoteAddon.provider === addon.provider ? ' selected' : ''}`} key={`${addon.provider}:${addon.id}`}>
+                    <div className="remote-addon-details">
+                      <div className="remote-addon-title">
+                        <h2>{addon.name}</h2>
+                        <span className="provider-badge">{addon.provider}</span>
+                      </div>
+                      <p>{addon.summary || 'No description provided.'}</p>
+                    </div>
+                    <button className="secondary-button" type="button" onClick={() => selectRemoteAddon(addon)}>
+                      {selectedRemoteAddon?.id === addon.id && selectedRemoteAddon.provider === addon.provider ? 'Selected' : 'View releases'}
+                    </button>
+                  </article>
+                ))}
+              </div>
+            )}
+
+            {selectedRemoteAddon && (
+              <section className="release-panel" aria-labelledby="release-title">
+                <h2 id="release-title">Releases for {selectedRemoteAddon.name}</h2>
+                <p className="compatibility-note">Reported game versions are provider metadata only; compatibility with the selected game flavour is not verified.</p>
+                {releaseState === 'loading' && <p role="status">Loading releases…</p>}
+                {releaseError && <p className="discover-error" role="alert">Could not load releases: {releaseError}</p>}
+                {releaseState === 'loaded' && !releaseError && remoteReleases.length === 0 && (
+                  <p className="discover-empty" role="status">No releases are available for this add-on.</p>
+                )}
+                {remoteReleases.length > 0 && (
+                  <ul className="release-options">
+                    {remoteReleases.map((release) => (
+                      <li className="release-option" key={release.id}>
+                        <span className="release-option-content">
+                          <strong>{release.displayName}</strong>
+                          <span>{release.releaseType} · {release.fileName}</span>
+                          <span>Reported game versions: {release.gameVersions.length ? release.gameVersions.join(', ') : 'Not specified'}</span>
+                          {!release.available && <span className="unavailable-label">Download availability not confirmed</span>}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            )}
+          </section>
+        ) : page === 'activity' ? (
           <section className="activity-panel" aria-label="Activity history">
             <h1>Activity</h1>
             {operations.map((operation) => (

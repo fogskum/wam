@@ -3,11 +3,12 @@ mod diagnostics;
 mod domain;
 mod paths;
 mod package_manager;
+mod providers;
 mod scanner;
 mod toc;
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use tauri::State;
 
@@ -17,6 +18,54 @@ use domain::{AddonFolder, AddonOperation, Installation, ManagedPackage};
 struct AppState {
     database: Mutex<Database>,
     backup_directory: PathBuf,
+    providers: Arc<providers::Registry>,
+}
+
+#[tauri::command]
+async fn has_curseforge_api_key(state: State<'_, AppState>) -> Result<bool, String> {
+    let registry = state.providers.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        providers::has_key(registry.credentials.as_ref()).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| "Credential task failed.".to_string())?
+}
+
+#[tauri::command]
+async fn set_curseforge_api_key(state: State<'_, AppState>, api_key: String) -> Result<(), String> {
+    let registry = state.providers.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        providers::set_key(registry.credentials.as_ref(), &api_key).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| "Credential task failed.".to_string())?
+}
+
+#[tauri::command]
+async fn search_remote_addons(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<Vec<providers::RemoteAddon>, String> {
+    let registry = state.providers.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        registry.search(&query).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| "Provider task failed.".to_string())?
+}
+
+#[tauri::command]
+async fn list_remote_releases(
+    state: State<'_, AppState>,
+    provider: String,
+    addon_id: String,
+) -> Result<Vec<providers::RemoteRelease>, String> {
+    let registry = state.providers.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        registry.releases(&provider, &addon_id).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| "Provider task failed.".to_string())?
 }
 
 #[tauri::command]
@@ -172,12 +221,14 @@ fn main() {
     let application_paths = paths::application_paths().expect("failed to initialise application paths");
     let database = Database::open(&application_paths.database)
         .expect("failed to open the application database");
+    let providers = providers::Registry::new();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
             database: Mutex::new(database),
             backup_directory: application_paths.backup_directory,
+            providers: Arc::new(providers),
         })
         .invoke_handler(tauri::generate_handler![
             list_installations,
@@ -194,6 +245,10 @@ fn main() {
             remove_local_package,
             set_local_package_enabled,
             rollback_addon_operation,
+            has_curseforge_api_key,
+            set_curseforge_api_key,
+            search_remote_addons,
+            list_remote_releases,
         ])
         .run(tauri::generate_context!())
         .expect("error while running the application");
