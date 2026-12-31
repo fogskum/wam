@@ -131,6 +131,14 @@ fn adopt_addon(state: State<'_, AppState>, folder_id: String) -> Result<(), Stri
 }
 
 #[tauri::command]
+fn delete_addon_folder(state: State<'_, AppState>, folder_id: String) -> Result<(), String> {
+    let mut database = state.database.lock().map_err(|_| "database lock failed")?;
+    database
+        .delete_addon_folder(&folder_id)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn export_diagnostics(state: State<'_, AppState>, destination_path: String) -> Result<(), String> {
     let database = state.database.lock().map_err(|_| "database lock failed")?;
     diagnostics::export_diagnostics(&database, std::path::Path::new(&destination_path))
@@ -238,6 +246,7 @@ fn main() {
             scan_installation,
             list_addons,
             adopt_addon,
+            delete_addon_folder,
             export_diagnostics,
             list_managed_packages,
             list_addon_operations,

@@ -26,6 +26,7 @@ describe('add-on layout', () => {
   beforeEach(async () => {
     invoke.mockReset();
     open.mockReset();
+    vi.stubGlobal('confirm', vi.fn());
     invoke.mockImplementation((command: string) => {
       if (command === 'list_installations') {
         return Promise.resolve([{ id: 'game', name: 'WoW', addonsPath: '/AddOns', lastScannedAt: null }]);
@@ -75,6 +76,19 @@ describe('add-on layout', () => {
     expect(container.textContent).toContain('Example add-on');
   });
 
+  it('requires confirmation before deleting an add-on', async () => {
+    const confirmMock = vi.mocked(window.confirm);
+    confirmMock.mockReturnValue(false);
+
+    await act(async () => { button('Delete').click(); });
+    expect(confirmMock).toHaveBeenCalledWith('Delete "Example" from this installation?');
+    expect(invoke).not.toHaveBeenCalledWith('delete_addon_folder', expect.anything());
+
+    confirmMock.mockReturnValue(true);
+    await act(async () => { button('Delete').click(); });
+    expect(invoke).toHaveBeenCalledWith('delete_addon_folder', { folderId: 'addon' });
+  });
+
   it('keeps the empty state visible when switching layouts', async () => {
     invoke.mockResolvedValue([]);
     await act(async () => { button('Rescan').click(); });
@@ -82,6 +96,34 @@ describe('add-on layout', () => {
 
     expect(button('List').getAttribute('aria-pressed')).toBe('true');
     expect(container.textContent).toContain('No add-ons found in the selected AddOns directory.');
+  });
+
+  it('shows descriptive warning text when hovering the warning count', async () => {
+    invoke.mockImplementation((command: string) => {
+      if (command === 'list_addons') {
+        return Promise.resolve([{
+          id: 'addon', relativePath: 'Example', status: 'unmanaged', newSincePreviousScan: false,
+          modules: [{
+            relativePath: 'Example.toc',
+            title: 'Example add-on',
+            warnings: [
+              'Line 1 is not a metadata header',
+              'Line 4 has a malformed metadata header',
+            ],
+          }],
+        }]);
+      }
+      if (command === 'list_managed_packages') return Promise.resolve([]);
+      if (command === 'list_addon_operations') return Promise.resolve([]);
+      return Promise.resolve();
+    });
+    await act(async () => { button('Rescan').click(); });
+
+    const warning = container.querySelector<HTMLElement>('.warning');
+    expect(warning?.textContent).toBe('Warnings: 2');
+    expect(warning?.getAttribute('title')).toBe(
+      'Line 1 is not a metadata header\nLine 4 has a malformed metadata header',
+    );
   });
 
   it('searches installed add-ons by name or folder and shows when no results match', async () => {

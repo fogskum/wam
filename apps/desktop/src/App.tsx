@@ -257,6 +257,10 @@ export default function App() {
 
   async function removePackage(managedPackage: ManagedPackage) {
     if (!window.confirm(`Remove "${managedPackage.name}" and keep a rollback backup?`)) return;
+    await removeManagedPackage(managedPackage);
+  }
+
+  async function removeManagedPackage(managedPackage: ManagedPackage) {
     try {
       setError(null);
       await invoke('remove_local_package', { packageId: managedPackage.id });
@@ -363,6 +367,25 @@ export default function App() {
       if (selectedId) {
         setAddons(await invoke<AddonFolder[]>('list_addons', { installationId: selectedId }));
       }
+    } catch (cause) {
+      setError(String(cause));
+    }
+  }
+
+  async function deleteAddon(addon: AddonFolder) {
+    if (!window.confirm(`Delete "${addon.relativePath}" from this installation?`)) return;
+
+    const managedPackage = packages.find((item) => item.folders.includes(addon.relativePath));
+    if (managedPackage) {
+      await removeManagedPackage(managedPackage);
+      return;
+    }
+
+    try {
+      setError(null);
+      await invoke('delete_addon_folder', { folderId: addon.id });
+      await rescan();
+      await refreshManagement();
     } catch (cause) {
       setError(String(cause));
     }
@@ -641,17 +664,33 @@ export default function App() {
                 {addon.newSincePreviousScan && <span className="new-state">New</span>}
                 <p className="folder-name">{addon.relativePath}</p>
               </div>
-              {addon.status === 'unmanaged' && (
-                <button className="secondary-button adopt-button" onClick={() => adoptAddon(addon.id)}>
-                  Adopt add-on
-                </button>
-              )}
+              <div className="addon-actions">
+                {addon.status === 'unmanaged' && (
+                  <button className="secondary-button adopt-button" onClick={() => adoptAddon(addon.id)}>
+                    Adopt add-on
+                  </button>
+                )}
+                {addon.status !== 'missing' && (
+                  <button className="secondary-button delete-button" onClick={() => deleteAddon(addon)}>
+                    Delete
+                  </button>
+                )}
+              </div>
               <div className="addon-modules">
                 {addon.modules.map((module) => (
                   <div className="module" key={module.relativePath}>
                     <span>{module.relativePath}</span>
                     {module.version && <span>v{module.version}</span>}
-                    {module.warnings.length > 0 && <span className="warning">Warnings: {module.warnings.length}</span>}
+                    {module.warnings.length > 0 && (
+                      <span
+                        className="warning"
+                        title={module.warnings.join('\n')}
+                        aria-label={`Warnings: ${module.warnings.join('; ')}`}
+                        role="note"
+                      >
+                        Warnings: {module.warnings.length}
+                      </span>
+                    )}
                   </div>
                 ))}
               </div>

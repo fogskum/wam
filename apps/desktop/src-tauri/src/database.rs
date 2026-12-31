@@ -4,6 +4,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use thiserror::Error;
 
 use std::collections::BTreeSet;
+use std::fs;
+use std::path::Component;
 
 use crate::domain::{AddonFolder, AddonOperation, FolderStatus, Installation, ManagedPackage, TocModule};
 use crate::package_manager::{
@@ -30,6 +32,12 @@ pub enum DatabaseError {
     Package(#[from] PackageError),
     #[error("add-on package not found")]
     PackageNotFound,
+    #[error("add-on folder not found")]
+    AddonFolderNotFound,
+    #[error("add-on folder path is invalid")]
+    InvalidAddonFolderPath,
+    #[error("could not remove add-on folder: {0}")]
+    RemoveAddonFolder(#[source] std::io::Error),
 }
 
 fn validate_installation_name(name: &str) -> Result<&str, DatabaseError> {
@@ -285,6 +293,37 @@ impl Database {
         if changed == 0 {
             return Err(DatabaseError::Sqlite(rusqlite::Error::QueryReturnedNoRows));
         }
+        Ok(())
+    }
+
+    pub fn delete_addon_folder(&mut self, folder_id: &str) -> Result<(), DatabaseError> {
+        let row: Option<(String, String)> = self.connection.query_row(
+            "SELECT installation_id, relative_path FROM addon_folders
+             WHERE id = ?1 AND present_in_latest_scan = 1",
+            [folder_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        let (installation_id, relative_path) = row.ok_or(DatabaseError::AddonFolderNotFound)?;
+
+        let addons_path_text: String = self.connection.query_row(
+            "SELECT addons_path FROM game_installations WHERE id = ?1",
+            [&installation_id],
+            |row| row.get(0),
+        )?;
+        let addons_path = validate_addons_directory(Path::new(&addons_path_text))?;
+
+        let mut components = Path::new(&relative_path).components();
+        match (components.next(), components.next()) {
+            (Some(Component::Normal(_)), None) => {}
+            _ => return Err(DatabaseError::InvalidAddonFolderPath),
+        }
+
+        let folder_path = addons_path.join(&relative_path);
+        if !folder_path.is_dir() {
+            return Err(DatabaseError::AddonFolderNotFound);
+        }
+        fs::remove_dir_all(&folder_path).map_err(DatabaseError::RemoveAddonFolder)?;
+        self.scan_installation(&installation_id)?;
         Ok(())
     }
 
@@ -743,6 +782,28 @@ mod tests {
             Err(DatabaseError::InstallationNotFound)
         ));
         assert_eq!(database.list_installations().unwrap()[0].name, "Retail");
+    }
+
+    #[test]
+    fn deleting_an_addon_folder_removes_it_and_rescans() {
+        let root = tempdir().unwrap();
+        let addons = root.path().join("AddOns");
+        fs::create_dir(&addons).unwrap();
+        let addon = addons.join("Example");
+        fs::create_dir(&addon).unwrap();
+        fs::write(addon.join("Example.toc"), b"## Title: Example\n").unwrap();
+
+        let mut database = Database::open(&root.path().join("test.sqlite")).unwrap();
+        let installation = database.add_installation("Retail", &addons).unwrap();
+        database.scan_installation(&installation.id).unwrap();
+        let addon_record = database.list_addons(&installation.id).unwrap().remove(0);
+
+        database.delete_addon_folder(&addon_record.id).unwrap();
+
+        assert!(!addon.exists());
+        let remaining = database.list_addons(&installation.id).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert!(matches!(remaining[0].status, FolderStatus::Missing));
     }
 
     #[test]
