@@ -74,6 +74,31 @@ async fn list_remote_releases(
 }
 
 #[tauri::command]
+async fn update_github_addon(
+    state: State<'_, AppState>,
+    installation_id: String,
+    addon_id: String,
+    release_id: String,
+    asset_id: String,
+    confirmed_folder_ids: Option<Vec<String>>,
+) -> Result<(), String> {
+    let registry = state.providers.clone();
+    let database = state.database.clone();
+    let backup_root = state.backup_directory.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let project_id = providers::github::project_id(&addon_id).map_err(|error| error.to_string())?;
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let archive = directory.path().join("update.zip");
+        let release = registry.download_github_update(&project_id, &release_id, &asset_id, &archive)
+            .map_err(|error| error.to_string())?;
+        let version = release.github_version.ok_or("This release's version cannot be compared.")?;
+        database.lock().map_err(|_| "Database lock failed.")?
+            .update_github_zip(&installation_id, &project_id, &version, &archive, &backup_root, confirmed_folder_ids.as_deref())
+            .map_err(|error| error.to_string())
+    }).await.map_err(|_| "GitHub update task failed.".to_string())?
+}
+
+#[tauri::command]
 fn list_installations(state: State<'_, AppState>) -> Result<Vec<Installation>, String> {
     let database = state.database.lock().map_err(|_| "database lock failed")?;
     database.list_installations().map_err(|error| error.to_string())
@@ -296,6 +321,7 @@ fn main() {
             set_curseforge_api_key,
             search_remote_addons,
             list_remote_releases,
+            update_github_addon,
             list_providers,
             set_provider_order,
             set_provider_scan_enabled,

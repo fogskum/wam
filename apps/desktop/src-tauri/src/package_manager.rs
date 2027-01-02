@@ -1,8 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zip::ZipArchive;
 
@@ -27,6 +28,12 @@ pub enum PackageError {
     PackageNotFound,
     #[error("backup could not be found or is incomplete")]
     InvalidBackup,
+    #[error("The ZIP does not contain exactly the installed add-on folders for this GitHub project.")]
+    UpdateFolderMismatch,
+    #[error("The ZIP TOC versions do not match the selected release tag.")]
+    UpdateVersionMismatch,
+    #[error("The update could not be fully restored. The original files are retained in the operation backup.")]
+    UpdateRecoveryRequired,
 }
 
 #[derive(Debug)]
@@ -37,6 +44,9 @@ pub struct PackageInstall {
 }
 
 fn safe_relative_path(name: &str) -> Result<PathBuf, PackageError> {
+    if name.contains(['\\', ':']) {
+        return Err(PackageError::UnsafeArchive("archive paths must use forward slashes and contain no drive or stream prefixes".into()));
+    }
     let path = Path::new(name);
     if path.is_absolute() {
         return Err(PackageError::UnsafeArchive("absolute paths are not allowed".into()));
@@ -122,18 +132,7 @@ fn copy_directory(source: &Path, destination: &Path) -> Result<(), PackageError>
     Ok(())
 }
 
-pub fn install_from_zip(
-    archive_path: &Path,
-    addons_path: &Path,
-    backup_root: &Path,
-    allowed_existing_folders: &BTreeSet<String>,
-) -> Result<PackageInstall, PackageError> {
-    let operation_id = new_id();
-    let staging_root = backup_root.join(".staging").join(&operation_id);
-    let backup_path = backup_root.join("backups").join(&operation_id);
-    fs::create_dir_all(&staging_root)?;
-    fs::create_dir_all(&backup_path)?;
-
+fn extract_zip(archive_path: &Path, staging_root: &Path) -> Result<BTreeSet<String>, PackageError> {
     let file = fs::File::open(archive_path).map_err(|error| PackageError::OpenArchive(error.to_string()))?;
     let mut archive = ZipArchive::new(file).map_err(|error| PackageError::OpenArchive(error.to_string()))?;
     if archive.len() > MAX_ARCHIVE_ENTRIES {
@@ -159,7 +158,7 @@ pub fn install_from_zip(
         }
 
         let components: Vec<_> = relative.components().collect();
-        if components.len() == 1 {
+        if components.len() == 1 && !entry.is_dir() {
             return Err(PackageError::UnsafeArchive("files must be inside an add-on folder".into()));
         }
         let top = components.first().and_then(|component| component.as_os_str().to_str().map(str::to_owned));
@@ -179,11 +178,14 @@ pub fn install_from_zip(
         }
         let mut output = fs::File::create(&destination)?;
         let mut buffer = [0u8; 64 * 1024];
+        let mut written = 0u64;
         loop {
             let count = entry.read(&mut buffer)?;
             if count == 0 {
                 break;
             }
+            written += count as u64;
+            if written > entry.size() { return Err(PackageError::TooLarge); }
             output.write_all(&buffer[..count])?;
         }
         output.flush()?;
@@ -192,6 +194,23 @@ pub fn install_from_zip(
     if folders.is_empty() {
         return Err(PackageError::UnsafeArchive("the archive must contain at least one add-on folder".into()));
     }
+
+    Ok(folders)
+}
+
+pub fn install_from_zip(
+    archive_path: &Path,
+    addons_path: &Path,
+    backup_root: &Path,
+    allowed_existing_folders: &BTreeSet<String>,
+) -> Result<PackageInstall, PackageError> {
+    let operation_id = new_id();
+    let staging_root = backup_root.join(".staging").join(&operation_id);
+    let backup_path = backup_root.join("backups").join(&operation_id);
+    fs::create_dir_all(&staging_root)?;
+    fs::create_dir_all(&backup_path)?;
+
+    let folders = extract_zip(archive_path, &staging_root)?;
 
     for folder in &folders {
         let destination = addons_path.join(folder);
@@ -230,6 +249,138 @@ pub fn install_from_zip(
         backup_path,
         archive_name,
     })
+}
+
+// Every original directory is backed up before the first replacement. Both staging
+// and the installed directories are on the same filesystem for atomic renames.
+fn replace_staged_folders(
+    addons_path: &Path,
+    staged: &Path,
+    displaced: &Path,
+    folders: &BTreeMap<String, String>,
+    require_existing: bool,
+) -> Result<(), PackageError> {
+    fs::create_dir_all(displaced)?;
+    let mut existing = BTreeSet::new();
+    for destination in folders.values() {
+        match fs::symlink_metadata(addons_path.join(destination)) {
+            Ok(metadata) if metadata.is_dir() => { existing.insert(destination); }
+            Err(error) if !require_existing && error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(PackageError::UnmanagedConflict),
+        }
+    }
+    let mut moved = Vec::new();
+    let result = (|| {
+        for (source, destination) in folders {
+            let had_original = existing.contains(destination);
+            if had_original { fs::rename(addons_path.join(destination), displaced.join(destination))?; }
+            moved.push((source, destination, had_original, false));
+            fs::rename(staged.join(source), addons_path.join(destination))?;
+            moved.last_mut().unwrap().3 = true;
+        }
+        Ok::<(), std::io::Error>(())
+    })();
+    if let Err(error) = result {
+        let mut recovered = true;
+        for (source, destination, had_original, installed) in moved.into_iter().rev() {
+            if installed && fs::rename(addons_path.join(destination), staged.join(source)).is_err() {
+                recovered = false;
+                continue;
+            }
+            if had_original && fs::rename(displaced.join(destination), addons_path.join(destination)).is_err() {
+                recovered = false;
+            }
+        }
+        return Err(if recovered { PackageError::Io(error) } else { PackageError::UpdateRecoveryRequired });
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct UpdateBackupFolder {
+    path: String,
+    owner: Option<(String, String)>,
+}
+
+pub fn update_from_zip(
+    archive_path: &Path,
+    addons_path: &Path,
+    backup_path: &Path,
+    folders: &BTreeMap<String, String>,
+    owners: &BTreeMap<String, (String, String)>,
+    release_version: &[u32],
+) -> Result<(), PackageError> {
+    let staging = tempfile::Builder::new().prefix(".wam-update-").tempdir_in(addons_path)?;
+    let staged = staging.path().join("new");
+    fs::create_dir(&staged)?;
+    let archive_folders = extract_zip(archive_path, &staged)?;
+    if archive_folders != folders.keys().cloned().collect() {
+        return Err(PackageError::UpdateFolderMismatch);
+    }
+    let scanned = crate::scanner::scan_addons_directory(&staged)
+        .map_err(|error| PackageError::UnsafeArchive(error.to_string()))?;
+    for folder in scanned.iter().filter(|folder| folders.contains_key(&folder.relative_path)) {
+        let version = folder.modules.iter().map(|module| crate::providers::numeric_version(module.version.as_deref()?))
+            .collect::<Option<Vec<_>>>().and_then(|versions| versions.into_iter().max());
+        if version.as_deref() != Some(release_version) {
+            return Err(PackageError::UpdateVersionMismatch);
+        }
+    }
+    fs::create_dir_all(backup_path)?;
+    for destination in folders.values() {
+        let source = addons_path.join(destination);
+        if !fs::symlink_metadata(&source)?.is_dir() { return Err(PackageError::UnmanagedConflict); }
+        copy_directory(&source, &backup_path.join(destination))?;
+    }
+    let manifest: Vec<_> = folders.values().map(|path| UpdateBackupFolder {
+        path: path.clone(), owner: owners.get(path).cloned(),
+    }).collect();
+    let manifest_file = fs::File::create(backup_path.join(".wam-update.json"))?;
+    serde_json::to_writer(&manifest_file, &manifest).map_err(std::io::Error::other)?;
+    manifest_file.sync_all()?;
+    let result = replace_staged_folders(addons_path, &staged, &staging.path().join("old"), folders, true);
+    if matches!(result, Err(PackageError::UpdateRecoveryRequired)) { let _ = staging.keep(); }
+    result
+}
+
+pub fn restore_update_backup(
+    addons_path: &Path,
+    backup_path: &Path,
+    packages: &[crate::domain::ManagedPackage],
+) -> Result<(), PackageError> {
+    let staging = tempfile::Builder::new().prefix(".wam-rollback-").tempdir_in(addons_path)?;
+    let staged = staging.path().join("new");
+    fs::create_dir(&staged)?;
+    let mut folders = BTreeMap::new();
+    let manifest: Vec<UpdateBackupFolder> = serde_json::from_reader(fs::File::open(backup_path.join(".wam-update.json"))?)
+        .map_err(|_| PackageError::InvalidBackup)?;
+    for folder in manifest {
+        let name = folder.path;
+        if safe_relative_path(&name)?.components().count() != 1 { return Err(PackageError::InvalidBackup); }
+        let destination = if let Some((package_id, logical_folder)) = folder.owner {
+            let package = packages.iter().find(|package| package.id == package_id && package.folders.contains(&logical_folder))
+                .ok_or(PackageError::PackageNotFound)?;
+            if package.enabled { logical_folder } else { format!("{logical_folder}.wam-disabled") }
+        } else {
+            if packages.iter().any(|package| package.folders.iter().any(|folder| {
+                let current = if package.enabled { folder.clone() } else { format!("{folder}.wam-disabled") };
+                current == name
+            })) { return Err(PackageError::UnmanagedConflict); }
+            name.clone()
+        };
+        if safe_relative_path(&destination)?.components().count() != 1 || folders.contains_key(&name)
+            || folders.values().any(|existing| existing == &destination) {
+            return Err(PackageError::InvalidBackup);
+        }
+        let source = backup_path.join(&name);
+        if !fs::symlink_metadata(&source)?.is_dir() { return Err(PackageError::InvalidBackup); }
+        copy_directory(&source, &staged.join(&name))?;
+        folders.insert(name, destination);
+    }
+    if folders.is_empty() { return Err(PackageError::InvalidBackup); }
+    let result = replace_staged_folders(addons_path, &staged, &staging.path().join("old"), &folders, false);
+    if matches!(result, Err(PackageError::UpdateRecoveryRequired)) { let _ = staging.keep(); }
+    result
 }
 
 pub fn remove_managed_folders(

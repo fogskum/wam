@@ -89,7 +89,7 @@ pub fn parse_toc(path: &Path) -> Result<TocModule, TocError> {
         unknown_fields,
         provider_hints: fields
             .iter()
-            .filter(|(key, _)| matches!(key.as_str(), "x-github" | "x-repository" | "x-curse-project-id"))
+            .filter(|(key, _)| matches!(key.as_str(), "x-github" | "x-repository" | "x-curse-project-id" | "x-part-of"))
             .map(|(key, values)| (key.clone(), values.clone()))
             .collect(),
         warnings: warnings.into_iter().chain(

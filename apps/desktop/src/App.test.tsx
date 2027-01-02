@@ -695,6 +695,96 @@ describe('add-on layout', () => {
     expect(container.querySelector('[role="alert"]')?.textContent).toContain('Search failed: CurseForge key unavailable');
   });
 
+  it('offers updates only for newer GitHub releases matching the installed project', async () => {
+    let version = [1, 9, 0, 0];
+    const zip = { id: '12', name: 'Example-retail.zip' };
+    invoke.mockImplementation((command: string, args?: { installationId: string; addonId: string; releaseId: string; assetId: string }) => {
+      if (command === 'list_installations') return Promise.resolve([
+        { id: 'game', name: 'Retail', addonsPath: '/AddOns', lastScannedAt: null },
+        { id: 'other', name: 'Classic', addonsPath: '/Classic/AddOns', lastScannedAt: null },
+      ]);
+      if (command === 'list_addons') return Promise.resolve(args?.installationId === 'game' ? [{
+        id: 'addon', relativePath: 'Example', status: 'unmanaged', modules: [{ relativePath: 'Example.toc', version: `${version[0]}.${version[1]}`, warnings: [] }],
+        githubUpdate: { projectId: 'owner/example', version },
+      }] : [{ id: 'unrelated', relativePath: 'Example', status: 'unmanaged', modules: [{ relativePath: 'Example.toc', version: '1.0', warnings: [] }], githubUpdate: { projectId: 'another/example', version: [1, 0, 0, 0] } }]);
+      if (command === 'search_remote_addons') return Promise.resolve([{ provider: 'github', id: 'owner/example', name: 'Example', summary: '' }]);
+      if (command === 'list_remote_releases') return Promise.resolve([
+        { id: 'new', displayName: 'Latest', tagName: 'v1.10', githubVersion: [1, 10, 0, 0], fileName: zip.name, releaseType: 'release', available: true, updateAssets: [zip], gameVersions: [] },
+        { id: 'current', displayName: 'v1.9', tagName: 'v1.9', githubVersion: [1, 9, 0, 0], fileName: zip.name, releaseType: 'release', available: true, updateAssets: [zip], gameVersions: [] },
+        { id: 'old', displayName: 'v1.8', tagName: 'v1.8', githubVersion: [1, 8, 0, 0], fileName: zip.name, releaseType: 'release', available: true, updateAssets: [zip], gameVersions: [] },
+        { id: 'preview', displayName: 'v2.0-beta', fileName: zip.name, releaseType: 'beta', available: true, gameVersions: [] },
+      ]);
+      if (command === 'update_github_addon') {
+        expect(args).toEqual({ installationId: 'game', addonId: 'owner/example', releaseId: 'new', assetId: '12' });
+        version = [1, 10, 0, 0];
+        return Promise.resolve();
+      }
+      return Promise.resolve([]);
+    });
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    await act(async () => { root.render(<App />); });
+    await act(async () => { button('Discover').click(); });
+    const search = container.querySelector<HTMLInputElement>('#remote-addon-search');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(search, 'example');
+      search?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { button('Search').click(); });
+    await act(async () => { button('View releases').click(); });
+    expect(container.querySelector('.installed-version')?.textContent).toContain('1.9');
+    expect(container.querySelectorAll('.release-update-actions button')).toHaveLength(1);
+    expect(container.querySelector('.release-options')?.textContent).toContain('Older than installed');
+    const selector = container.querySelector<HTMLSelectElement>('select')!;
+    await act(async () => { selector.value = 'other'; selector.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(container.querySelectorAll('.release-update-actions button')).toHaveLength(0);
+    await act(async () => { selector.value = 'game'; selector.dispatchEvent(new Event('change', { bubbles: true })); });
+    await act(async () => { button('Update to v1.10').click(); });
+    expect(invoke).toHaveBeenCalledWith('update_github_addon', { installationId: 'game', addonId: 'owner/example', releaseId: 'new', assetId: '12' });
+    expect(container.querySelector('.installed-version')?.textContent).toContain('1.10');
+    expect(container.querySelectorAll('.release-update-actions button')).toHaveLength(0);
+    expect(container.textContent).toContain('Updated to v1.10. Backup retained.');
+  });
+
+  it('offers the Skycoat update without a GitHub TOC reference and confirms the four-folder bundle', async () => {
+    const names = ['Skycoat', 'Skycoat_BetterBlizzFrames', 'Skycoat_Palettes', 'Skycoat_Preview'];
+    let version = [1, 0, 4, 0];
+    const addon = { provider: 'github', id: 'simonjacknine/skycoat', name: 'skycoat', summary: '' };
+    invoke.mockImplementation((command: string) => {
+      if (command === 'list_installations') return Promise.resolve([{ id: 'game', name: 'Forever', addonsPath: '/AddOns', lastScannedAt: null }]);
+      if (command === 'list_addons') return Promise.resolve(names.map((name, index) => ({
+        id: name, relativePath: name, status: 'unmanaged', modules: [{ relativePath: `${name}.toc`, version: `1.0.${version[2]}`, warnings: [] }],
+        githubUpdate: { projectId: null, version, localName: name.toLowerCase(), partOf: index === 0 ? null : 'skycoat', inferred: true },
+      })));
+      if (command === 'search_remote_addons') return Promise.resolve([addon]);
+      if (command === 'list_remote_releases') return Promise.resolve([{ id: '505290270', displayName: 'Skycoat 1.0.5', tagName: 'v1.0.5', githubVersion: [1, 0, 5, 0], fileName: 'Skycoat-1.0.5.zip', releaseType: 'release', available: true, updateAssets: [{ id: '977731005', name: 'Skycoat-1.0.5.zip' }], gameVersions: [] }]);
+      if (command === 'update_github_addon') { version = [1, 0, 5, 0]; return Promise.resolve(); }
+      return Promise.resolve([]);
+    });
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    await act(async () => { root.render(<App />); });
+    await act(async () => { button('Discover').click(); });
+    const search = container.querySelector<HTMLInputElement>('#remote-addon-search');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(search, 'skycoat');
+      search?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { button('Search').click(); });
+    await act(async () => { button('View releases').click(); });
+    expect(container.querySelector('.installed-version')?.textContent).toContain('1.0.4');
+    expect(container.textContent).toContain('Possible local match: Skycoat, Skycoat_BetterBlizzFrames, Skycoat_Palettes, Skycoat_Preview');
+    vi.mocked(window.confirm).mockReturnValue(false);
+    await act(async () => { button('Update to v1.0.5').click(); });
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining('simonjacknine/skycoat'));
+    expect(invoke).not.toHaveBeenCalledWith('update_github_addon', expect.anything());
+    vi.mocked(window.confirm).mockReturnValue(true);
+    await act(async () => { button('Update to v1.0.5').click(); });
+    expect(invoke).toHaveBeenCalledWith('update_github_addon', { installationId: 'game', addonId: 'simonjacknine/skycoat', releaseId: '505290270', assetId: '977731005', confirmedFolderIds: names });
+    expect(container.querySelector('.installed-version')?.textContent).toContain('1.0.5');
+    expect(container.querySelector('.release-update-actions button')).toBeNull();
+  });
+
   it('shows release availability without offering remote installation', async () => {
     invoke.mockImplementation((command: string) => {
       if (command === 'has_curseforge_api_key') return Promise.resolve(true);
@@ -720,7 +810,7 @@ describe('add-on layout', () => {
     await act(async () => { button('View releases').click(); });
 
     expect(container.textContent).toContain('Download availability not confirmed');
-    expect(container.textContent).toContain('Remote installation is not available yet.');
+    expect(container.textContent).toContain('New add-ons require a local ZIP.');
     expect(Array.from(container.querySelectorAll('button')).some((element) => element.textContent === 'Install selected release')).toBe(false);
     expect(invoke).not.toHaveBeenCalledWith('install_remote_release', expect.anything());
   });
@@ -812,6 +902,6 @@ describe('add-on layout', () => {
 
     expect(container.textContent).not.toContain('Loading releases');
     expect(container.textContent).toContain('raid.zip');
-    expect(container.textContent).toContain('Remote installation is not available yet.');
+    expect(container.textContent).toContain('New add-ons require a local ZIP.');
   });
 });

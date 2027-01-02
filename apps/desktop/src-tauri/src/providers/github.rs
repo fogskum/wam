@@ -1,13 +1,17 @@
 use std::sync::OnceLock;
+use std::io::{self, Read};
+use std::path::Path;
+use std::time::Duration;
 
 use reqwest::blocking::Client;
 use serde::Deserialize;
 
 use super::curseforge::{bounded_body, build_client};
-use super::{Provider, ProviderError, RemoteAddon, RemoteRelease};
+use super::{numeric_version, Provider, ProviderError, RemoteAddon, RemoteRelease, UpdateAsset};
 
 const API_BASE: &str = "https://api.github.com";
 const MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_DOWNLOAD_BYTES: u64 = 250 * 1024 * 1024;
 
 trait Transport: Send + Sync {
     fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Vec<u8>, ProviderError>;
@@ -96,7 +100,7 @@ impl GitHub {
     }
 }
 
-pub(super) fn project_id(value: &str) -> Result<String, ProviderError> {
+pub(crate) fn project_id(value: &str) -> Result<String, ProviderError> {
     let value = value.trim();
     let repository = if value.starts_with("https://") {
         let url = reqwest::Url::parse(value).map_err(|_| ProviderError::InvalidId)?;
@@ -207,8 +211,68 @@ struct Release {
 
 #[derive(Deserialize)]
 struct Asset {
+    #[serde(default)]
+    id: u64,
+    #[serde(default)]
+    size: u64,
     name: String,
     state: String,
+}
+
+impl Asset {
+    fn zip(&self) -> bool {
+        self.state == "uploaded" && self.name.to_ascii_lowercase().ends_with(".zip")
+    }
+
+    fn downloadable(&self) -> bool {
+        self.zip() && self.id > 0 && self.size > 0 && self.size <= MAX_DOWNLOAD_BYTES
+    }
+}
+
+fn download_host_allowed(url: &reqwest::Url) -> bool {
+    url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+        && url.port().is_none() && matches!(url.host_str(), Some("api.github.com" | "github.com" | "release-assets.githubusercontent.com" | "objects.githubusercontent.com"))
+}
+
+fn asset_download_url(project: &str, tag: &str, asset: &str) -> Result<reqwest::Url, ProviderError> {
+    let (owner, repo) = project.split_once('/').ok_or(ProviderError::InvalidId)?;
+    let mut url = reqwest::Url::parse("https://github.com").map_err(|_| ProviderError::InvalidId)?;
+    url.path_segments_mut().map_err(|_| ProviderError::InvalidId)?
+        .extend([owner, repo, "releases", "download", tag, asset]);
+    Ok(url)
+}
+
+fn download_zip(project: &str, tag: &str, asset: &Asset, destination: &Path) -> Result<(), ProviderError> {
+    let client = Client::builder()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(180))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() < 5 && download_host_allowed(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error("unexpected download redirect")
+            }
+        }))
+        .build().map_err(|_| ProviderError::DownloadFailed)?;
+    let response = client.get(asset_download_url(project, tag, &asset.name)?)
+        .header("User-Agent", "WAM/0.1")
+        .header("Accept", "application/octet-stream")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send().map_err(|_| ProviderError::DownloadFailed)?;
+    if !response.status().is_success() {
+        return Err(ProviderError::HttpStatus(response.status().as_u16()));
+    }
+    if response.content_length().is_some_and(|length| length != asset.size) {
+        return Err(ProviderError::DownloadFailed);
+    }
+    let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(destination)
+        .map_err(|_| ProviderError::DownloadFailed)?;
+    let bytes = io::copy(&mut response.take(asset.size + 1), &mut output)
+        .map_err(|_| ProviderError::DownloadFailed)?;
+    if bytes != asset.size { return Err(ProviderError::DownloadFailed); }
+    output.sync_all().map_err(|_| ProviderError::DownloadFailed)?;
+    Ok(())
 }
 
 impl Release {
@@ -216,19 +280,26 @@ impl Release {
         if self.id == 0 || self.tag_name.trim().is_empty() || self.draft {
             return Err(ProviderError::InvalidResponse);
         }
-        let archive = self.assets.iter().find(|asset| {
-            asset.state == "uploaded" && asset.name.to_ascii_lowercase().ends_with(".zip")
-        });
+        let archive = self.assets.iter().find(|asset| asset.zip());
+        let github_version = if self.prerelease { None } else { numeric_version(&self.tag_name) };
+        let update_assets = if github_version.is_some() {
+            self.assets.iter().filter(|asset| asset.downloadable()).map(|asset| UpdateAsset {
+                id: asset.id.to_string(), name: asset.name.clone(),
+            }).collect()
+        } else { Vec::new() };
         Ok(RemoteRelease {
             id: self.id.to_string(),
             display_name: self
                 .name
                 .filter(|name| !name.trim().is_empty())
-                .unwrap_or(self.tag_name),
+                .unwrap_or_else(|| self.tag_name.clone()),
             file_name: archive.map(|asset| asset.name.clone()).unwrap_or_default(),
             release_type: if self.prerelease { "beta" } else { "release" }.into(),
             game_versions: Vec::new(),
             available: archive.is_some(),
+            tag_name: Some(self.tag_name),
+            github_version,
+            update_assets,
         })
     }
 }
@@ -316,6 +387,20 @@ impl Provider for GitHub {
             .collect())
     }
 
+    fn download_update(&self, addon_id: &str, release_id: &str, asset_id: &str, destination: &Path) -> Result<RemoteRelease, ProviderError> {
+        let project = project_id(addon_id)?;
+        let release_id: u64 = release_id.parse().map_err(|_| ProviderError::InvalidId)?;
+        let asset_id: u64 = asset_id.parse().map_err(|_| ProviderError::InvalidId)?;
+        let release: Release = self.request(&format!("/repos/{project}/releases/{release_id}"), &[])?;
+        if release.id != release_id || release.draft || release.prerelease || numeric_version(&release.tag_name).is_none() {
+            return Err(ProviderError::InvalidUpdate);
+        }
+        let asset = release.assets.iter().find(|asset| asset.id == asset_id && asset.downloadable())
+            .ok_or(ProviderError::InvalidUpdate)?;
+        download_zip(&project, &release.tag_name, asset, destination)?;
+        release.into_remote()
+    }
+
     fn latest(&self, addon_id: &str) -> Result<Option<RemoteRelease>, ProviderError> {
         let id = project_id(addon_id)?;
         let release: Release = match self.request(&format!("/repos/{id}/releases/latest"), &[]) {
@@ -360,6 +445,22 @@ mod tests {
             transport: Box::new(Fake(Mutex::new(responses.into()))),
         }
     }
+    #[test]
+    fn release_tags_and_uploaded_zip_assets_drive_update_metadata() {
+        let release: Release = serde_json::from_str(r#"{"id":1,"name":"Raid release","tag_name":"v1.10","draft":false,"prerelease":false,"assets":[{"id":2,"size":100,"name":"retail.zip","state":"uploaded"},{"id":3,"size":100,"name":"classic.zip","state":"uploaded"},{"id":4,"size":100,"name":"source.tar.gz","state":"uploaded"},{"id":5,"size":100,"name":"draft.zip","state":"new"}]}"#).unwrap();
+        let remote = release.into_remote().unwrap();
+        assert_eq!(remote.tag_name.as_deref(), Some("v1.10"));
+        assert!(remote.github_version.unwrap() > numeric_version("1.9.9").unwrap());
+        assert_eq!(remote.update_assets.iter().map(|asset| asset.id.as_str()).collect::<Vec<_>>(), ["2", "3"]);
+        assert_eq!(numeric_version("V1.0"), numeric_version("1.0.0"));
+        assert!(numeric_version("v1.0-beta").is_none());
+        let url = asset_download_url("owner/example", "v1.10", "release #1.zip").unwrap();
+        assert_eq!(url.as_str(), "https://github.com/owner/example/releases/download/v1.10/release%20%231.zip");
+        assert!(download_host_allowed(&url));
+        assert!(!download_host_allowed(&reqwest::Url::parse("https://github.com.evil.example/a.zip").unwrap()));
+        assert!(!download_host_allowed(&reqwest::Url::parse("http://release-assets.githubusercontent.com/a.zip").unwrap()));
+    }
+
     #[test]
     fn validates_repository_references_without_accepting_other_hosts_or_paths() {
         for value in [

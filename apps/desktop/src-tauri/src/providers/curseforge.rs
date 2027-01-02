@@ -276,6 +276,7 @@ impl Provider for CurseForge {
                     release_type: "release".into(),
                     game_versions: file.game_versions,
                     available: false,
+                    tag_name: None, github_version: None, update_assets: vec![],
                 }));
             }
             if complete { return Ok(None); }
@@ -374,6 +375,7 @@ impl Provider for CurseForge {
                     release_type: release_type.into(),
                     game_versions: item.game_versions,
                     available,
+                    tag_name: None, github_version: None, update_assets: vec![],
                 })
             })
             .collect()

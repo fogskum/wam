@@ -1,6 +1,6 @@
 mod credentials;
 mod curseforge;
-mod github;
+pub(crate) mod github;
 
 use serde::Serialize;
 use std::sync::Arc;
@@ -49,6 +49,10 @@ pub enum ProviderError {
     ReleaseNotFound,
     #[error("The declared project differs from the saved provider match. Clear the match before rescanning.")]
     ChangedReference,
+    #[error("This GitHub release or ZIP asset is unavailable for updating.")]
+    InvalidUpdate,
+    #[error("The GitHub ZIP download failed or exceeded its size limit.")]
+    DownloadFailed,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,12 +74,41 @@ pub struct RemoteRelease {
     pub release_type: String,
     pub game_versions: Vec<String>,
     pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github_version: Option<Vec<u32>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub update_assets: Vec<UpdateAsset>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAsset {
+    pub id: String,
+    pub name: String,
+}
+
+// Compare stable numeric versions, allowing v prefixes and omitted trailing zeroes.
+pub fn numeric_version(value: &str) -> Option<Vec<u32>> {
+    let value = value.trim();
+    let value = value.strip_prefix(['v', 'V']).unwrap_or(value);
+    let mut parts = value.split('.').map(|part| {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) { return None; }
+        part.parse::<u32>().ok()
+    }).collect::<Option<Vec<_>>>()?;
+    if parts.len() > 4 { return None; }
+    while parts.len() < 4 { parts.push(0); }
+    Some(parts)
 }
 
 trait Provider: Send + Sync {
     fn id(&self) -> &'static str;
     fn search(&self, query: &str) -> Result<Vec<RemoteAddon>, ProviderError>;
     fn releases(&self, addon_id: &str) -> Result<Vec<RemoteRelease>, ProviderError>;
+    fn download_update(&self, _addon_id: &str, _release_id: &str, _asset_id: &str, _destination: &std::path::Path) -> Result<RemoteRelease, ProviderError> {
+        Err(ProviderError::UnsupportedProvider)
+    }
     fn latest(&self, addon_id: &str) -> Result<Option<RemoteRelease>, ProviderError> {
         Ok(self.releases(addon_id)?.into_iter().find(|release| release.release_type == "release"))
     }
@@ -204,6 +237,10 @@ impl Registry {
         checks
     }
 
+    pub fn download_github_update(&self, addon_id: &str, release_id: &str, asset_id: &str, destination: &std::path::Path) -> Result<RemoteRelease, ProviderError> {
+        self.provider("github")?.download_update(addon_id, release_id, asset_id, destination)
+    }
+
     pub fn releases(
         &self,
         provider: &str,
@@ -215,6 +252,54 @@ impl Registry {
             .ok_or(ProviderError::UnsupportedProvider)?
             .releases(addon_id)
     }
+}
+
+pub fn github_update_target(folder: &AddonFolder) -> Option<crate::domain::GitHubUpdateTarget> {
+    if matches!(folder.status, FolderStatus::Missing) || folder.modules.is_empty() { return None; }
+    let declared = declared_project(folder, "github").ok()?;
+    let saved = folder.provider_ref.as_ref().filter(|saved| saved.provider == "github");
+    if declared.as_ref().zip(saved).is_some_and(|(project, saved)| project != &saved.project_id) { return None; }
+    let inferred = declared.is_none();
+    let project_id = declared.or_else(|| saved.map(|reference| reference.project_id.clone()));
+    let local_name = folder.relative_path.to_ascii_lowercase();
+    // X-Part-Of identifies an add-on bundle. Older inventories also have the
+    // required dependencies we can use for a conventionally named companion.
+    let explicit_parents: BTreeSet<_> = folder.modules.iter()
+        .flat_map(|module| module.provider_hints.get("x-part-of").into_iter().flatten())
+        .map(|name| name.trim().to_ascii_lowercase()).filter(|name| !name.is_empty() && name != &local_name)
+        .collect();
+    let dependency_parents: BTreeSet<_> = folder.modules.iter().flat_map(|module| &module.dependencies)
+        .map(|name| name.to_ascii_lowercase()).filter(|name| {
+            !name.is_empty() && local_name.strip_prefix(name).is_some_and(|suffix| suffix.starts_with(['_', '-']))
+        }).collect();
+    let parents = if explicit_parents.is_empty() { dependency_parents } else { explicit_parents };
+    let part_of = if parents.len() == 1 { parents.into_iter().next() } else { None };
+    // Conflicting bundle metadata cannot establish a name-only match.
+    if inferred && project_id.is_none() && part_of.is_none() && folder.modules.iter()
+        .any(|module| module.provider_hints.get("x-part-of").is_some_and(|values| values.iter().any(|name| !name.eq_ignore_ascii_case(&local_name)))) {
+        return None;
+    }
+    let version = folder.modules.iter().map(|module| numeric_version(module.version.as_deref()?))
+        .collect::<Option<Vec<_>>>().and_then(|versions| versions.into_iter().max());
+    Some(crate::domain::GitHubUpdateTarget { project_id, version, local_name, part_of, inferred })
+}
+
+pub fn github_update_candidates<'a>(folders: &'a [AddonFolder], project_id: &str) -> Vec<&'a AddonFolder> {
+    let Some((_, repository)) = project_id.split_once('/') else { return Vec::new(); };
+    let mut matched: Vec<_> = folders.iter().filter(|folder| folder.github_update.as_ref()
+        .is_some_and(|target| target.project_id.as_deref() == Some(project_id))).collect();
+    if matched.is_empty() {
+        matched.extend(folders.iter().filter(|folder| folder.github_update.as_ref().is_some_and(|target| {
+            target.project_id.is_none() && target.part_of.is_none() && target.local_name == repository
+        })));
+    }
+    let roots: BTreeSet<_> = matched.iter().filter_map(|folder| folder.github_update.as_ref())
+        .map(|target| target.local_name.as_str()).collect();
+    let companions: Vec<_> = folders.iter().filter(|folder| folder.github_update.as_ref().is_some_and(|target| {
+        target.project_id.is_none() && target.part_of.as_deref().is_some_and(|parent| roots.contains(parent))
+    })).collect();
+    matched.extend(companions);
+    matched
 }
 
 fn declared_project(folder: &AddonFolder, provider: &str) -> Result<Option<String>, ProviderError> {
@@ -363,7 +448,7 @@ mod tests {
                 Err(error) => Err(error.clone()),
                 Ok(true) => Ok(Some(RemoteRelease {
                     id: "release-1".into(), display_name: "v2".into(), file_name: "addon.zip".into(),
-                    release_type: "release".into(), game_versions: vec![], available: true,
+                    release_type: "release".into(), game_versions: vec![], available: true, tag_name: None, github_version: None, update_assets: vec![],
                 })),
             }
         }
@@ -392,7 +477,7 @@ mod tests {
         AddonFolder {
             id: id.into(), relative_path: id.into(), status: FolderStatus::Unmanaged,
             modules: vec![crate::toc::parse_toc(&path).unwrap()],
-            new_since_previous_scan: true, provider_ref: None,
+            new_since_previous_scan: true, provider_ref: None, github_update: None,
         }
     }
 
@@ -530,7 +615,7 @@ mod tests {
                 self.started.send(()).unwrap();
                 self.resume.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5)).unwrap();
                 Ok(Some(RemoteRelease { id: "1".into(), display_name: "v2".into(),
-                    file_name: "".into(), release_type: "release".into(), game_versions: vec![], available: false }))
+                    file_name: "".into(), release_type: "release".into(), game_versions: vec![], available: false, tag_name: None, github_version: None, update_assets: vec![] }))
             }
         }
         let root = tempfile::tempdir().unwrap();

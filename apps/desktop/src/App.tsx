@@ -22,6 +22,13 @@ interface AddonFolder {
     lastCheckedAt: string | null;
     lastError: string | null;
   } | null;
+  githubUpdate?: {
+    projectId: string | null;
+    version: number[] | null;
+    localName?: string;
+    partOf?: string | null;
+    inferred?: boolean;
+  } | null;
 }
 
 function providerLabel(id: string) {
@@ -71,6 +78,32 @@ interface RemoteRelease {
   releaseType: string;
   gameVersions: string[];
   available: boolean;
+  tagName?: string;
+  githubVersion?: number[];
+  updateAssets?: { id: string; name: string }[];
+}
+
+function githubUpdateCandidates(addons: AddonFolder[], projectId: string): AddonFolder[] {
+  const repository = projectId.split('/')[1];
+  if (!repository) return [];
+  const candidates = addons.filter((addon) => addon.status !== 'missing' && addon.githubUpdate);
+  let matched = candidates.filter((addon) => addon.githubUpdate?.projectId === projectId);
+  if (matched.length === 0) {
+    matched = candidates.filter((addon) => addon.githubUpdate?.projectId === null
+      && !addon.githubUpdate.partOf && addon.githubUpdate.localName === repository);
+  }
+  const roots = new Set(matched.map((addon) => addon.githubUpdate?.localName ?? addon.relativePath.toLowerCase()));
+  const companions = candidates.filter((addon) => addon.githubUpdate?.projectId === null
+    && addon.githubUpdate.partOf && roots.has(addon.githubUpdate.partOf));
+  return [...matched, ...companions];
+}
+
+function compareVersions(left: number[], right: number[]): number {
+  for (let index = 0; index < Math.max(left.length, right.length); index++) {
+    const difference = (left[index] ?? 0) - (right[index] ?? 0);
+    if (difference !== 0) return difference;
+  }
+  return 0;
 }
 
 interface AddonOperation {
@@ -115,6 +148,9 @@ export default function App() {
   const [remoteReleases, setRemoteReleases] = useState<RemoteRelease[]>([]);
   const [releaseState, setReleaseState] = useState<'idle' | 'loading' | 'loaded'>('idle');
   const [releaseError, setReleaseError] = useState<string | null>(null);
+  const [updating, setUpdating] = useState(false);
+  const updateInProgress = useRef(false);
+  const [updateResult, setUpdateResult] = useState<{ installationId: string; projectId: string; message: string; failed: boolean } | null>(null);
   const [providers, setProviders] = useState<AddonProvider[]>([]);
   const [providerState, setProviderState] = useState<'loading' | 'loaded' | 'error'>('loading');
   const [providerError, setProviderError] = useState<string | null>(null);
@@ -137,6 +173,29 @@ export default function App() {
   const inventoryRequest = useRef(0);
   const providerListRef = useRef<HTMLOListElement>(null);
   const providerFocus = useRef<{ id: string; direction: -1 | 1 } | null>(null);
+  const githubTargets = selectedRemoteAddon?.provider.toLowerCase() === 'github'
+    ? githubUpdateCandidates(addons, selectedRemoteAddon.id.toLowerCase())
+    : [];
+  const inferredMatch = githubTargets.some((addon) => addon.githubUpdate?.inferred);
+  const installedVersions = githubTargets.flatMap((addon) => addon.modules.map((module) => module.version).filter(Boolean));
+  const visibleUpdateResult = updateResult?.installationId === selectedId && updateResult.projectId === selectedRemoteAddon?.id
+    ? updateResult : null;
+
+  function releaseComparison(release: RemoteRelease) {
+    const remote = release.githubVersion;
+    if (!selectedId || !remote || githubTargets.length === 0) return null;
+    const versions = githubTargets.flatMap((addon) => addon.githubUpdate?.version ? [addon.githubUpdate.version] : []);
+    if (versions.length !== githubTargets.length) return null;
+    const comparisons = versions.map((version) => compareVersions(version, remote));
+    if (comparisons.some((comparison) => comparison > 0)) return 'older';
+    if (comparisons.some((comparison) => comparison < 0)) return 'newer';
+    return 'installed';
+  }
+
+  function canUpdateRelease(release: RemoteRelease) {
+    return releaseComparison(release) === 'newer' && release.available && !!release.updateAssets?.length;
+  }
+
   const searchTerm = addonSearch.trim().toLowerCase();
   const filteredAddons = addons.filter((addon) => {
     if (!searchTerm) return true;
@@ -360,6 +419,28 @@ export default function App() {
       if (requestId !== releaseRequest.current) return;
       setReleaseError(String(cause));
       setReleaseState('loaded');
+    }
+  }
+
+  async function updateGithubAddon(release: RemoteRelease, assetId: string) {
+    if (!selectedId || !selectedRemoteAddon || updateInProgress.current || !canUpdateRelease(release)) return;
+    const installationId = selectedId;
+    const projectId = selectedRemoteAddon.id;
+    if (inferredMatch && !window.confirm(`Update ${githubTargets.map((addon) => addon.relativePath).join(', ')} from GitHub repository ${projectId}?\n\nThe match uses the installed add-on names and companion metadata. Confirm this is the correct project.`)) return;
+    const confirmedFolderIds = inferredMatch ? githubTargets.map((addon) => addon.id) : undefined;
+    updateInProgress.current = true;
+    setUpdating(true);
+    setUpdateResult(null);
+    try {
+      await invoke('update_github_addon', { installationId, addonId: projectId, releaseId: release.id, assetId, ...(confirmedFolderIds ? { confirmedFolderIds } : {}) });
+      await refreshAfterMutation(installationId);
+      setUpdateResult({ installationId, projectId, message: `Updated to ${release.tagName ?? release.displayName}. Backup retained.`, failed: false });
+    } catch (cause) {
+      await refreshInventory(installationId);
+      setUpdateResult({ installationId, projectId, message: String(cause), failed: true });
+    } finally {
+      updateInProgress.current = false;
+      setUpdating(false);
     }
   }
 
@@ -652,7 +733,7 @@ export default function App() {
             <header className="discover-heading">
               <div>
                 <h1 id="discover-title">Discover add-ons</h1>
-                <p>Search providers in priority order and view releases. GitHub prioritizes WoW topics and Lua, then checks top results for .toc files and ZIP releases. Matches are not verified for compatibility. Remote installation is not available yet.</p>
+                <p>Search providers in priority order and view releases. GitHub prioritizes WoW topics and Lua, then checks top results for .toc files and ZIP releases. Matches are not verified for compatibility. GitHub updates are available for matched installed add-ons. New add-ons require a local ZIP.</p>
               </div>
               <span className="provider-badge">GitHub · CurseForge</span>
             </header>
@@ -734,6 +815,21 @@ export default function App() {
               <section className="release-panel" aria-labelledby="release-title">
                 <h2 id="release-title">Releases for {selectedRemoteAddon.name}</h2>
                 <p className="compatibility-note">Reported game versions are provider metadata only; compatibility with the selected game flavour is not verified.</p>
+                {githubTargets.length > 0 && (
+                  <p className="installed-version">
+                    Installed version{new Set(installedVersions).size > 1 ? 's' : ''}: {Array.from(new Set(installedVersions)).join(', ') || 'Unknown'}
+                    {githubTargets.some((addon) => !addon.githubUpdate?.version) && ' · At least one local version cannot be compared.'}
+                  </p>
+                )}
+                {inferredMatch && (
+                  <p className="compatibility-note">Possible local match: {githubTargets.map((addon) => addon.relativePath).join(', ')}. Confirm the GitHub project when updating.</p>
+                )}
+                {visibleUpdateResult && (
+                  <p role={visibleUpdateResult.failed ? 'alert' : 'status'} className={visibleUpdateResult.failed ? 'discover-error' : 'discover-status'}>
+                    {visibleUpdateResult.message}
+                  </p>
+                )}
+                {updating && <p role="status">Downloading and updating add-on…</p>}
                 {releaseState === 'loading' && <p role="status">Loading releases…</p>}
                 {releaseError && <p className="discover-error" role="alert">Could not load releases: {releaseError}</p>}
                 {releaseState === 'loaded' && !releaseError && remoteReleases.length === 0 && (
@@ -745,10 +841,25 @@ export default function App() {
                       <li className="release-option" key={release.id}>
                         <span className="release-option-content">
                           <strong>{release.displayName}</strong>
+                          {release.tagName && release.tagName !== release.displayName && <span>Tag: {release.tagName}</span>}
                           <span>{release.releaseType} · {release.fileName}</span>
                           <span>Reported game versions: {release.gameVersions.length ? release.gameVersions.join(', ') : 'Not specified'}</span>
                           {!release.available && <span className="unavailable-label">Download availability not confirmed</span>}
                         </span>
+                        {releaseComparison(release) === 'installed' && <span className="release-version-status">Installed version</span>}
+                        {releaseComparison(release) === 'older' && <span className="release-version-status">Older than installed</span>}
+                        {releaseComparison(release) === 'newer' && (
+                          <div className="release-update-actions">
+                            <span className="update-available">Update available</span>
+                            {!canUpdateRelease(release) && <span className="release-version-status">No downloadable update ZIP available</span>}
+                            {canUpdateRelease(release) && release.updateAssets?.map((asset) => (
+                              <button key={asset.id} className="primary-button" type="button" disabled={updating}
+                                onClick={() => updateGithubAddon(release, asset.id)}>
+                                {release.updateAssets?.length === 1 ? `Update to ${release.tagName ?? release.displayName}` : `Update using ${asset.name}`}
+                              </button>
+                            ))}
+                          </div>
+                        )}
                       </li>
                     ))}
                   </ul>

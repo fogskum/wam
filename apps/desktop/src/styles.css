@@ -149,3 +149,9 @@ nav { display: grid; gap: 6px; }
   .key-setup { grid-template-columns: minmax(0, 1fr); }
   .release-panel { padding: 12px; }
 }
+
+.release-update-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.update-available { color: #b7dca8; font-size: 13px; font-weight: 600; }
+.installed-version { color: #c5d0df; font-size: 13px; margin: 0 0 10px; }
+
+.release-version-status { color: #aeb8c7; font-size: 12px; }
