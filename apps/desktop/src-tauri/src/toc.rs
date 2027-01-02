@@ -72,6 +72,13 @@ pub fn parse_toc(path: &Path) -> Result<TocModule, TocError> {
             .collect()
     };
 
+    let mut interfaces: Vec<_> = fields.iter()
+        .filter(|(key, _)| key.as_str() == "interface" || key.starts_with("interface-"))
+        .collect();
+    interfaces.sort_by(|(left, _), (right, _)| left.cmp(right));
+    let interface_name = (!interfaces.is_empty()).then(|| interfaces.into_iter()
+        .flat_map(|(_, values)| values.iter().map(String::as_str)).collect::<Vec<_>>().join(", "));
+
     let relative_path = path
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -82,7 +89,7 @@ pub fn parse_toc(path: &Path) -> Result<TocModule, TocError> {
         title: first("title"),
         author: first("author"),
         version: first("version"),
-        interface_name: first("interface"),
+        interface_name,
         notes: first("notes"),
         dependencies: split_list("dependencies"),
         optional_dependencies: split_list("optionaldeps"),

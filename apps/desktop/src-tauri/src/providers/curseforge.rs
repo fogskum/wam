@@ -267,15 +267,19 @@ impl File {
             && self.is_early_access_content != Some(true) {
             release_version(&self.display_name, &self.file_name)
         } else { None };
+        let compatible_flavors = super::flavor::reported_flavors(&self.game_versions);
+        let compatible_flavors = if compatible_flavors.is_empty() {
+            super::flavor::named_flavors(&self.file_name)
+        } else { compatible_flavors };
         let update_assets = if available && curseforge_version.is_some()
             && self.file_name.to_ascii_lowercase().ends_with(".zip")
             && self.file_length.is_some_and(|length| length > 0 && length <= MAX_DOWNLOAD_BYTES)
             && self.download_url.as_deref().and_then(|url| reqwest::Url::parse(url).ok()).as_ref().is_some_and(download_url_allowed) {
-            vec![UpdateAsset { id: self.id.to_string(), name: self.file_name.clone() }]
+            vec![UpdateAsset { id: self.id.to_string(), name: self.file_name.clone(), compatible_flavors: compatible_flavors.clone() }]
         } else { Vec::new() };
         RemoteRelease {
             id: self.id.to_string(), display_name: self.display_name, file_name: self.file_name,
-            release_type: release_type.into(), game_versions: self.game_versions, available,
+            release_type: release_type.into(), game_versions: self.game_versions, compatible_flavors, available,
             tag_name: None, github_version: None, curseforge_version, update_assets,
         }
     }
@@ -321,12 +325,8 @@ pub(super) fn valid_id(id: &str) -> Result<u32, ProviderError> {
     Ok(number)
 }
 
-impl Provider for CurseForge {
-    fn id(&self) -> &'static str {
-        "curseforge"
-    }
-
-    fn latest(&self, addon_id: &str) -> Result<Option<RemoteRelease>, ProviderError> {
+impl CurseForge {
+    fn latest_matching(&self, addon_id: &str, flavor: Option<super::GameFlavor>) -> Result<Option<RemoteRelease>, ProviderError> {
         let id = valid_id(addon_id)?;
         let key = required_key(self.credentials.as_ref())?;
         let project: Envelope<Mod> = match self.request(&format!("/v1/mods/{id}"), &[], &key) {
@@ -336,7 +336,10 @@ impl Provider for CurseForge {
         if project.data.id != id || project.data.game_id != WOW_GAME_ID {
             return Err(ProviderError::InvalidResponse);
         }
+        let distribution_allowed = project.data.allow_mod_distribution == Some(true)
+            && project.data.is_available == Some(true);
         let mut index = 0;
+        let mut unknown = None;
         for _ in 0..10 {
             let index_text = index.to_string();
             let response: Page<File> = self.request(
@@ -353,22 +356,35 @@ impl Provider for CurseForge {
             index += response.pagination.result_count;
             let complete = index >= response.pagination.total_count;
             // Files are newest first; unpublished files and pre-releases cannot establish a match.
-            if let Some(file) = response.data.into_iter().find(|file| {
+            for file in response.data.into_iter().filter(|file| {
                 file.release_type == 1 && matches!(file.file_status, Some(4 | 10))
             }) {
-                return Ok(Some(RemoteRelease {
-                    id: file.id.to_string(),
-                    display_name: file.display_name,
-                    file_name: file.file_name,
-                    release_type: "release".into(),
-                    game_versions: file.game_versions,
-                    available: false,
-                    tag_name: None, github_version: None, curseforge_version: None, update_assets: vec![],
-                }));
+                let release = file.into_remote(distribution_allowed);
+                match flavor {
+                    None => return Ok(Some(release)),
+                    Some(target) if release.compatible_flavors.contains(&target) => return Ok(Some(release)),
+                    Some(_) if release.compatible_flavors.is_empty() && unknown.is_none() => unknown = Some(release),
+                    _ => {}
+                }
             }
-            if complete { return Ok(None); }
+            if complete { return Ok(unknown); }
         }
         Err(ProviderError::TooManyReleases)
+    }
+
+}
+
+impl Provider for CurseForge {
+    fn id(&self) -> &'static str {
+        "curseforge"
+    }
+
+    fn latest(&self, addon_id: &str) -> Result<Option<RemoteRelease>, ProviderError> {
+        self.latest_matching(addon_id, None)
+    }
+
+    fn latest_for_flavor(&self, addon_id: &str, flavor: super::GameFlavor) -> Result<Option<RemoteRelease>, ProviderError> {
+        self.latest_matching(addon_id, Some(flavor))
     }
 
     fn search(&self, query: &str) -> Result<Vec<RemoteAddon>, ProviderError> {
@@ -404,7 +420,7 @@ impl Provider for CurseForge {
             .collect()
     }
 
-    fn download_update(&self, addon_id: &str, release_id: &str, asset_id: &str, destination: &Path) -> Result<RemoteRelease, ProviderError> {
+    fn download_update(&self, addon_id: &str, release_id: &str, asset_id: &str, flavor: super::GameFlavor, destination: &Path) -> Result<RemoteRelease, ProviderError> {
         let id = valid_id(addon_id)?;
         let file_id = valid_id(release_id)?;
         if valid_id(asset_id)? != file_id { return Err(ProviderError::InvalidUpdate); }
@@ -424,6 +440,7 @@ impl Provider for CurseForge {
         let size = file.file_length;
         let release = file.into_remote(distribution_allowed);
         if release.update_assets.is_empty() { return Err(ProviderError::InvalidUpdate); }
+        if !super::flavor::permits(&release.compatible_flavors, flavor) { return Err(ProviderError::IncompatibleFlavor); }
         download_zip(&url.ok_or(ProviderError::InvalidUpdate)?, size.ok_or(ProviderError::InvalidUpdate)?, destination)?;
         Ok(release)
     }
@@ -552,15 +569,15 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let destination = root.path().join("update.zip");
         let (p, calls) = provider(vec![]);
-        assert!(matches!(p.download_update("12", "34", "35", &destination), Err(ProviderError::InvalidUpdate)));
+        assert!(matches!(p.download_update("12", "34", "35", super::super::GameFlavor::Retail, &destination), Err(ProviderError::InvalidUpdate)));
         assert!(calls.lock().unwrap().is_empty());
 
         let (p, _) = provider(vec![json(PROJECT), json(&file.replace(r#""modId":12"#, r#""modId":13"#))]);
-        assert!(matches!(p.download_update("12", "34", "34", &destination), Err(ProviderError::InvalidResponse)));
+        assert!(matches!(p.download_update("12", "34", "34", super::super::GameFlavor::Retail, &destination), Err(ProviderError::InvalidResponse)));
 
         let restricted = PROJECT.replace(r#""allowModDistribution":true"#, r#""allowModDistribution":false"#);
         let (p, calls) = provider(vec![json(&restricted), json(file)]);
-        assert!(matches!(p.download_update("12", "34", "34", &destination), Err(ProviderError::InvalidUpdate)));
+        assert!(matches!(p.download_update("12", "34", "34", super::super::GameFlavor::Retail, &destination), Err(ProviderError::InvalidUpdate)));
         assert!(calls.lock().unwrap()[1].starts_with("/v1/mods/12/files/34?"));
         assert!(!destination.exists());
     }
@@ -698,12 +715,26 @@ mod tests {
 
     #[test]
     fn scan_checks_only_the_latest_page_even_for_large_projects() {
-        let files = FILES.replace(r#""totalCount":2"#, r#""totalCount":501"#);
+        let files = FILES.replace(r#""totalCount":2"#, r#""totalCount":501"#)
+            .replace(r#""displayName":"Version""#, r#""displayName":"Example 1.10""#);
         let (p, calls) = provider(vec![json(PROJECT), json(&files)]);
-        assert_eq!(p.latest("12").unwrap().unwrap().display_name, "Version");
+        let latest = p.latest("12").unwrap().unwrap();
+        assert_eq!(latest.display_name, "Example 1.10");
+        assert_eq!(latest.curseforge_version, numeric_version("1.10"));
         assert_eq!(calls.lock().unwrap().len(), 2);
         let (p, _) = provider(vec![Err(ProviderError::HttpStatus(404))]);
         assert!(p.latest("12").unwrap().is_none());
+    }
+
+    #[test]
+    fn flavor_check_pages_past_newer_incompatible_files() {
+        let first = FILES.replace(r#""totalCount":2"#, r#""totalCount":3"#);
+        let second = r#"{"data":[{"id":36,"gameId":1,"modId":12,"fileStatus":4,"displayName":"Example 1.9","fileName":"Example-1.9.zip","releaseType":1,"gameVersions":["1.15.7","Classic"]}],"pagination":{"index":2,"pageSize":50,"resultCount":1,"totalCount":3}}"#;
+        let (p, calls) = provider(vec![json(PROJECT), json(&first), json(second)]);
+        let release = p.latest_for_flavor("12", super::super::GameFlavor::ClassicEra).unwrap().unwrap();
+        assert_eq!(release.id, "36");
+        assert_eq!(release.compatible_flavors, vec![super::super::GameFlavor::ClassicEra]);
+        assert_eq!(calls.lock().unwrap().len(), 3);
     }
 
     #[test]

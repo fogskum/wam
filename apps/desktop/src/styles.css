@@ -28,7 +28,7 @@ nav { display: grid; gap: 6px; }
 .topbar-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .installation-name-form { display: flex; flex: none; flex-wrap: wrap; align-items: end; gap: 12px; margin: 16px 24px 0; }
 .installation-name-field { display: grid; flex: 1 1 220px; gap: 6px; min-width: 0; color: #aeb8c7; font-size: 12px; }
-.installation-name-field input { width: 100%; min-width: 0; border: 1px solid #3b4655; border-radius: 6px; padding: 8px 10px; color: #fff; background: #202733; font-size: 14px; }
+.installation-name-field input, .installation-name-field select { width: 100%; min-width: 0; border: 1px solid #3b4655; border-radius: 6px; padding: 8px 10px; color: #fff; background: #202733; font-size: 14px; }
 .installation-name-field input[aria-invalid="true"] { border-color: #e58b8b; }
 .installation-name-actions { display: flex; gap: 8px; }
 .installation-name-actions .secondary-button { margin: 0; }
@@ -60,6 +60,7 @@ nav { display: grid; gap: 6px; }
 .status { border-radius: 999px; padding: 3px 8px; font-size: 11px; background: #314054; text-transform: capitalize; }
 .status-adopted { background: #1f5d49; }
 .status-missing { background: #714235; }
+.addon-update-state { display: block; margin-top: 8px; }
 .new-state { display: inline-block; margin-top: 8px; color: #74b8ed; font-size: 12px; }
 .folder-name { overflow-wrap: anywhere; color: #9aa7b8; font-size: 13px; }
 .module { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; border-top: 1px solid #293241; padding-top: 8px; margin-top: 8px; overflow-wrap: anywhere; font-size: 12px; }

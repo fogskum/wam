@@ -276,15 +276,30 @@ fn download_zip(project: &str, tag: &str, asset: &Asset, destination: &Path) -> 
 }
 
 impl Release {
+    fn asset_flavors(&self, asset: &Asset) -> Vec<super::GameFlavor> {
+        let flavors = super::flavor::named_flavors(&asset.name);
+        if !flavors.is_empty() { return flavors; }
+        self.name.as_deref().map(super::flavor::named_flavors).unwrap_or_default()
+    }
+
     fn into_remote(self) -> Result<RemoteRelease, ProviderError> {
         if self.id == 0 || self.tag_name.trim().is_empty() || self.draft {
             return Err(ProviderError::InvalidResponse);
         }
         let archive = self.assets.iter().find(|asset| asset.zip());
+        let asset_flavors: Vec<_> = self.assets.iter().filter(|asset| asset.zip())
+            .map(|asset| self.asset_flavors(asset)).collect();
+        let compatible_flavors = if asset_flavors.is_empty() {
+            self.name.as_deref().map(super::flavor::named_flavors).unwrap_or_default()
+        } else if asset_flavors.iter().any(Vec::is_empty) {
+            Vec::new()
+        } else {
+            asset_flavors.into_iter().flatten().collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+        };
         let github_version = if self.prerelease { None } else { numeric_version(&self.tag_name) };
         let update_assets = if github_version.is_some() {
             self.assets.iter().filter(|asset| asset.downloadable()).map(|asset| UpdateAsset {
-                id: asset.id.to_string(), name: asset.name.clone(),
+                id: asset.id.to_string(), name: asset.name.clone(), compatible_flavors: self.asset_flavors(asset),
             }).collect()
         } else { Vec::new() };
         Ok(RemoteRelease {
@@ -296,6 +311,7 @@ impl Release {
             file_name: archive.map(|asset| asset.name.clone()).unwrap_or_default(),
             release_type: if self.prerelease { "beta" } else { "release" }.into(),
             game_versions: Vec::new(),
+            compatible_flavors,
             available: archive.is_some(),
             tag_name: Some(self.tag_name),
             github_version,
@@ -388,7 +404,7 @@ impl Provider for GitHub {
             .collect())
     }
 
-    fn download_update(&self, addon_id: &str, release_id: &str, asset_id: &str, destination: &Path) -> Result<RemoteRelease, ProviderError> {
+    fn download_update(&self, addon_id: &str, release_id: &str, asset_id: &str, flavor: super::GameFlavor, destination: &Path) -> Result<RemoteRelease, ProviderError> {
         let project = project_id(addon_id)?;
         let release_id: u64 = release_id.parse().map_err(|_| ProviderError::InvalidId)?;
         let asset_id: u64 = asset_id.parse().map_err(|_| ProviderError::InvalidId)?;
@@ -398,6 +414,7 @@ impl Provider for GitHub {
         }
         let asset = release.assets.iter().find(|asset| asset.id == asset_id && asset.downloadable())
             .ok_or(ProviderError::InvalidUpdate)?;
+        if !super::flavor::permits(&release.asset_flavors(asset), flavor) { return Err(ProviderError::IncompatibleFlavor); }
         download_zip(&project, &release.tag_name, asset, destination)?;
         release.into_remote()
     }
@@ -453,6 +470,9 @@ mod tests {
         assert_eq!(remote.tag_name.as_deref(), Some("v1.10"));
         assert!(remote.github_version.unwrap() > numeric_version("1.9.9").unwrap());
         assert_eq!(remote.update_assets.iter().map(|asset| asset.id.as_str()).collect::<Vec<_>>(), ["2", "3"]);
+        assert_eq!(remote.update_assets[0].compatible_flavors, vec![super::super::GameFlavor::Retail]);
+        assert!(remote.update_assets[1].compatible_flavors.contains(&super::super::GameFlavor::ClassicEra));
+        assert!(!remote.update_assets[1].compatible_flavors.contains(&super::super::GameFlavor::Retail));
         assert_eq!(numeric_version("V1.0"), numeric_version("1.0.0"));
         assert!(numeric_version("v1.0-beta").is_none());
         let url = asset_download_url("owner/example", "v1.10", "release #1.zip").unwrap();
@@ -486,6 +506,16 @@ mod tests {
             assert!(project_id(value).is_err(), "{value}");
         }
     }
+    #[test]
+    fn flavor_check_skips_newer_github_release_for_another_client() {
+        let retail = r#"{"id":2,"name":null,"tag_name":"v2","draft":false,"prerelease":false,"assets":[{"id":2,"name":"addon-retail.zip","state":"uploaded","size":100}]}"#;
+        let classic = r#"{"id":1,"name":null,"tag_name":"v1","draft":false,"prerelease":false,"assets":[{"id":1,"name":"addon-vanilla.zip","state":"uploaded","size":100}]}"#;
+        let p = provider(vec![Ok(retail.as_bytes().to_vec()), Ok(format!("[{retail},{classic}]").into_bytes())]);
+        let release = p.latest_for_flavor("owner/repo", super::super::GameFlavor::ClassicEra).unwrap().unwrap();
+        assert_eq!(release.id, "1");
+        assert_eq!(release.compatible_flavors, vec![super::super::GameFlavor::ClassicEra]);
+    }
+
     #[test]
     fn normalizes_search_releases_and_distinguishes_absence_from_errors() {
         let release = br#"{"id":1,"name":null,"tag_name":"v2","draft":false,"prerelease":false,"assets":[{"name":"addon.zip","state":"uploaded"}]}"#.to_vec();

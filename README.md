@@ -36,7 +36,7 @@ The bundle is written to `apps/desktop/src-tauri/target/release/bundle/appimage/
 
 ## Phase 1 scope
 
-- Local AddOns directory selection with custom installation names and renaming
+- Local AddOns directory selection with custom installation names, assigned game flavours, and renaming
 - Immediate-child folder and `.toc` scanning
 - SQLite persistence
 - Adoption and reconciliation
@@ -62,7 +62,7 @@ Phase 1 does not include remote providers or package management.
 
 ### Local matching and release checks
 
-Rescan saves the local inventory first, then checks provider metadata. Use **Enabled for scans** under **Providers** to exclude a provider from matching and pause checks for its saved matches without affecting Discover. Each unmatched folder tries enabled providers in priority order, stopping at its first verified match. Matching uses explicit top-level TOC headers, not folder or title guesses:
+At launch, WAM refreshes each installation’s local inventory and checks provider releases in the background. Add-ons with newer comparable releases appear first in both grid and list views. **View update** opens the matched project’s releases in Discover. Rescan saves the local inventory first, then checks provider metadata. Use **Enabled for scans** under **Providers** to exclude a provider from matching and pause checks for its saved matches without affecting Discover. Each unmatched folder tries enabled providers in priority order, stopping at its first verified match. Matching uses explicit top-level TOC headers, not folder or title guesses:
 
 - GitHub: `## X-GitHub: owner/repository` (or an HTTPS GitHub repository URL), or `## X-Repository: https://github.com/owner/repository`.
 - CurseForge: `## X-Curse-Project-ID: 12345`.
@@ -71,12 +71,18 @@ Folders without these references remain unmatched. Conflicting or malformed refe
 
 The matched provider and project ID are saved in SQLite. Later rescans check only that provider, regardless of changes to the priority order. Matches survive restarts and managed enable/disable operations. **Clear provider match** on an add-on allows its next scan to match using the current priority. If its declared project changes, the saved match must be cleared explicitly.
 
-Add-on cards show the latest reported stable release and retain the last successful metadata if a check fails. CurseForge checks page through the newest files until they find a published stable release; reaching the ten-page safety limit is reported as an error, not a missing project. Game-flavour compatibility is not verified. Local scan results and successful matches remain saved when other provider checks fail. Requests for folders sharing a project are reused within a scan; provider-wide credential, network and rate-limit failures stop further calls to that provider for that scan. Changing add-ons or provider settings during a check discards its pending metadata; rescan to retry.
+Add-on cards show the latest reported stable release and retain the last successful metadata if a check fails. CurseForge checks page through the newest files until they find a published stable release; reaching the ten-page safety limit is reported as an error, not a missing project. Release checks select the latest stable file for the assigned game flavour where metadata identifies it. Local scan results and successful matches remain saved when other provider checks fail. Requests for folders sharing a project are reused within a scan; provider-wide credential, network and rate-limit failures stop further calls to that provider for that scan. Changing add-ons or provider settings during a check discards its pending metadata; rescan to retry.
 
 ### Provider updates
 
-In Discover, open a GitHub or CurseForge result’s releases with a WoW installation selected. WAM uses declared GitHub references when available. It can also suggest a local match when an installed folder has the exact repository name, including companion folders identified by `X-Part-Of` or matching folder prefixes and required dependencies. Name-based matches require confirmation of the GitHub project before updating. WAM compares published stable GitHub tags with installed numeric TOC versions (for example `v1.2.3` and `1.2.4`). Current and older releases are identified. Newer releases show an **Update** action for each uploaded ZIP asset. Choose the asset intended for your game flavour.
+In Discover, open a GitHub or CurseForge result’s releases with a WoW installation selected. WAM uses declared GitHub references when available. It can also suggest a local match when an installed folder has the exact repository name, including companion folders identified by `X-Part-Of` or matching folder prefixes and required dependencies. Name-based matches require confirmation of the GitHub project before updating. WAM compares published stable GitHub tags with installed numeric TOC versions (for example `v1.2.3` and `1.2.4`). Current and older releases are identified. Newer releases show an **Update** action for each uploaded ZIP asset. GitHub ZIP labels and CurseForge game versions identify compatible releases and assets. Unknown compatibility is shown explicitly and can be reviewed manually. Downloaded ZIP TOC interface metadata is checked before a provider update replaces files for a known live client flavour.
 
 CurseForge updates use the installed add-on’s `X-Curse-Project-ID` or saved CurseForge match and compare stable file versions from the release name or ZIP filename with the installed TOC version. The **Update** action appears when the provider permits distribution and supplies a downloadable ZIP.
 
-Updates require a ZIP with exactly the matched installed add-on folders and matching release TOC versions. WAM validates the download, stages the new files, saves backups, and replaces the existing folders. Successful updates appear in Activity and can be rolled back. Managed enable/disable state and unmanaged folder ownership are preserved. Unrecognized or incomparable versions require a manual ZIP update. New remote installations, automatic compatibility checks, and dependency resolution are not implemented.
+Updates require a ZIP with exactly the matched installed add-on folders and matching release TOC versions. WAM validates the download, stages the new files, saves backups, and replaces the existing folders. Successful updates appear in Activity and can be rolled back. Managed enable/disable state and unmanaged folder ownership are preserved. Unrecognized or incomparable versions require a manual ZIP update. New remote installations, exact game-build compatibility checks, and dependency resolution are not implemented.
+
+### Game flavours
+
+Each installation has a persisted flavour. When adding an installation, WAM suggests a flavour from its standard WoW directory name and allows it to be changed before saving. Existing installations are migrated using the same directory conventions, with Retail as the fallback for custom paths. The selected installation's **Game flavour** control allows correcting the assignment and triggers a new release check.
+
+Retail, Classic Era, Classic Progression, specific Classic expansions, Forever, PTR, and Beta are supported. Compatibility is determined at the flavour level, using provider metadata and common ZIP labels. Unknown compatibility is shown for manual review.

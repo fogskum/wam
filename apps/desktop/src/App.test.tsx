@@ -45,11 +45,61 @@ describe('add-on layout', () => {
     document.body.appendChild(container);
     root = createRoot(container);
     await act(async () => { root.render(<App />); });
+    invoke.mockClear();
   });
 
   afterEach(async () => {
     await act(async () => { root.unmount(); });
     container.remove();
+  });
+
+  it('checks updates on launch and places newer matched releases first in both layouts', async () => {
+    let finishScan: (() => void) | undefined;
+    let checked = false;
+    invoke.mockImplementation((command: string) => {
+      if (command === 'list_installations') return Promise.resolve([
+        { id: 'game', name: 'WoW', addonsPath: '/AddOns', lastScannedAt: null },
+      ]);
+      if (command === 'scan_installation') return new Promise<void>((resolve) => {
+        finishScan = () => { checked = true; resolve(); };
+      });
+      if (command === 'list_addons') return Promise.resolve([
+        ['A Current', 'github', 'owner/current', [2, 0, 0, 0], 'adopted'],
+        ['B Github', 'github', 'owner/github', [1, 9, 0, 0], 'unmanaged'],
+        ['C Missing', 'github', 'owner/missing', [1, 0, 0, 0], 'missing'],
+        ['D CurseForge', 'curseforge', '42', [1, 9, 0, 0], 'adopted'],
+      ].map(([name, provider, projectId, version, status]) => ({
+        id: name, relativePath: name, status, modules: [{ relativePath: 'addon.toc', version: '1.9', warnings: [] }],
+        [provider === 'github' ? 'githubUpdate' : 'curseforgeUpdate']: { projectId, version },
+        providerRef: {
+          provider, projectId, latestVersion: 'Version 2', latestReleaseVersion: checked ? [2, 0, 0, 0] : null,
+          lastCheckedAt: null, lastError: null,
+        },
+      })));
+      if (command === 'list_remote_releases') return Promise.resolve([{
+        id: '34', displayName: '2.0', fileName: 'example.zip', releaseType: 'release',
+        gameVersions: [], available: true, curseforgeVersion: [2, 0, 0, 0],
+        updateAssets: [{ id: '34', name: 'example.zip' }],
+      }]);
+      return Promise.resolve([]);
+    });
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    await act(async () => { root.render(<App />); });
+    expect(invoke).toHaveBeenCalledWith('scan_installation', { installationId: 'game' });
+    expect(container.querySelectorAll('.addon-card')).toHaveLength(4);
+    expect(container.querySelector('.addon-update-state')).toBeNull();
+    expect(button('Scanning…').disabled).toBe(true);
+    await act(async () => { finishScan?.(); });
+    const ordering = () => Array.from(container.querySelectorAll('.folder-name'), (element) => element.textContent);
+    expect(ordering()).toEqual(['B Github', 'D CurseForge', 'A Current', 'C Missing']);
+    expect(container.querySelectorAll('.addon-update-state')).toHaveLength(2);
+    await act(async () => { button('List').click(); });
+    expect(ordering()).toEqual(['B Github', 'D CurseForge', 'A Current', 'C Missing']);
+    const curseforgeCard = Array.from(container.querySelectorAll('.addon-card')).find((card) => card.textContent?.includes('D CurseForge'));
+    await act(async () => { curseforgeCard?.querySelector<HTMLButtonElement>('.primary-button')?.click(); });
+    expect(invoke).toHaveBeenCalledWith('list_remote_releases', { provider: 'curseforge', addonId: '42' });
+    expect(button('Update to 2.0')).toBeTruthy();
   });
 
   it('switches layouts without losing add-on details or actions', async () => {
@@ -208,7 +258,9 @@ describe('add-on layout', () => {
     expect(container.querySelector('.addon-provider')).toBeNull();
     expect(document.activeElement).toBe(button('Rescan'));
     expect(container.querySelector('.match-announcement')?.textContent).toContain('Provider match cleared');
-    expect(invoke).not.toHaveBeenCalledWith('scan_installation', expect.anything());
+    expect(invoke.mock.calls.filter(([command]) => command === 'scan_installation')).toEqual([
+      ['scan_installation', { installationId: 'game' }],
+    ]);
   });
 
   it('does not display scan results from a previously selected installation', async () => {
@@ -228,7 +280,6 @@ describe('add-on layout', () => {
     await act(async () => { root.unmount(); });
     root = createRoot(container);
     await act(async () => { root.render(<App />); });
-    await act(async () => { button('Rescan').click(); });
     expect(button('Scanning…').disabled).toBe(true);
     expect(button('Add installation').disabled).toBe(true);
     expect(button('Add installation').title).toContain('Wait for the current scan');
@@ -239,6 +290,8 @@ describe('add-on layout', () => {
     });
     await act(async () => { finishScan?.(); });
     expect(container.querySelector('.folder-name')?.textContent).toBe('other');
+    expect(button('Scanning…').disabled).toBe(true);
+    await act(async () => { finishScan?.(); });
     expect(button('Rescan').disabled).toBe(false);
   });
 
@@ -268,7 +321,6 @@ describe('add-on layout', () => {
     await act(async () => { root.unmount(); });
     root = createRoot(container);
     await act(async () => { root.render(<App />); });
-    await act(async () => { button('Rescan').click(); });
     const selector = container.querySelector<HTMLSelectElement>('select')!;
     await act(async () => {
       selector.value = 'other';
@@ -283,7 +335,7 @@ describe('add-on layout', () => {
     ]);
     expect(container.querySelector('[role="alert"]')).toBeNull();
     await act(async () => { pending.get('game')?.(); });
-    expect(invoke).toHaveBeenCalledWith('scan_installation', { installationId: 'other', refreshLocal: false });
+    expect(invoke).toHaveBeenCalledWith('scan_installation', { installationId: 'other' });
     expect(container.querySelector('.folder-name')?.textContent).toBe('other');
     expect(button('Scanning…').disabled).toBe(true);
     await act(async () => { pending.get('other')?.(); });
@@ -315,7 +367,6 @@ describe('add-on layout', () => {
     await act(async () => { root.unmount(); });
     root = createRoot(container);
     await act(async () => { root.render(<App />); });
-    await act(async () => { button('Rescan').click(); });
     await act(async () => { button('Delete').click(); });
     await act(async () => { button('Delete').click(); });
     expect(container.querySelectorAll('.status-missing')).toHaveLength(2);
@@ -425,10 +476,10 @@ describe('add-on layout', () => {
   });
 
   it('creates a named installation only after the user saves', async () => {
-    open.mockResolvedValue('/new/AddOns');
+    open.mockResolvedValue('/new/_classic_era_/Interface/AddOns');
     invoke.mockImplementation((command: string) => {
       if (command === 'add_installation') {
-        return Promise.resolve({ id: 'new', name: 'Classic', addonsPath: '/new/AddOns', lastScannedAt: null });
+        return Promise.resolve({ id: 'new', name: 'Classic', flavor: 'classic-mists', addonsPath: '/new/_classic_era_/Interface/AddOns', lastScannedAt: null });
       }
       if (command === 'list_addons') return Promise.resolve([]);
       if (command === 'list_managed_packages') return Promise.resolve([]);
@@ -445,12 +496,24 @@ describe('add-on layout', () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, '  Classic  ');
       input?.dispatchEvent(new Event('input', { bubbles: true }));
     });
+    const flavor = container.querySelector<HTMLSelectElement>('#installation-flavor')!;
+    expect(flavor.value).toBe('classic-era');
+    await act(async () => { flavor.value = 'classic-mists'; flavor.dispatchEvent(new Event('change', { bubbles: true })); });
     await act(async () => { button('Save').click(); });
 
-    expect(invoke).toHaveBeenCalledWith('add_installation', { name: 'Classic', addonsPath: '/new/AddOns' });
+    expect(invoke).toHaveBeenCalledWith('add_installation', { name: 'Classic', addonsPath: '/new/_classic_era_/Interface/AddOns', flavor: 'classic-mists' });
     expect(container.querySelector('select')?.value).toBe('new');
     expect(container.querySelector('select')?.textContent).toContain('Classic');
+    expect(container.querySelectorAll<HTMLSelectElement>('.topbar select')[1].value).toBe('classic-mists');
     expect(document.activeElement).toBe(button('Add installation'));
+  });
+
+  it('persists a changed installation flavour and rechecks provider releases', async () => {
+    const selector = container.querySelectorAll<HTMLSelectElement>('.topbar select')[1];
+    await act(async () => { selector.value = 'classic-era'; selector.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(invoke).toHaveBeenCalledWith('set_installation_flavor', { installationId: 'game', flavor: 'classic-era' });
+    expect(invoke).toHaveBeenCalledWith('scan_installation', { installationId: 'game', refreshLocal: false });
+    expect(selector.value).toBe('classic-era');
   });
 
   it('cancels a new installation without creating it', async () => {
@@ -660,7 +723,7 @@ describe('add-on layout', () => {
     await act(async () => { button('View releases').click(); });
     expect(invoke).toHaveBeenCalledWith('list_remote_releases', { provider: 'CurseForge', addonId: '42' });
     expect(container.textContent).toContain('Reported game versions: 11.0.2');
-    expect(container.textContent).toContain('compatibility with the selected game flavour is not verified');
+    expect(container.textContent).toContain('Compatibility is based on reported game versions or ZIP names');
     expect(container.textContent).toContain('RaidHelper.zip');
 
     invoke.mockImplementation((command: string) => {
@@ -700,11 +763,12 @@ describe('add-on layout', () => {
     ['curseforge', '42', '43', 'curseforgeUpdate', 'curseforgeVersion'],
   ])('offers updates only for newer %s releases matching the installed project', async (provider, projectId, unrelatedId, targetKey, versionKey) => {
     let version = [1, 9, 0, 0];
-    const zip = { id: '12', name: 'Example-retail.zip' };
+    const zip = { id: '12', name: 'Example-retail.zip', compatibleFlavors: ['retail'] };
+    const classicZip = { id: '13', name: 'Example-classic.zip', compatibleFlavors: ['classic-era'] };
     invoke.mockImplementation((command: string, args?: { installationId: string; addonId: string; releaseId: string; assetId: string }) => {
       if (command === 'list_installations') return Promise.resolve([
-        { id: 'game', name: 'Retail', addonsPath: '/AddOns', lastScannedAt: null },
-        { id: 'other', name: 'Classic', addonsPath: '/Classic/AddOns', lastScannedAt: null },
+        { id: 'game', name: 'Retail', flavor: 'retail', addonsPath: '/AddOns', lastScannedAt: null },
+        { id: 'other', name: 'Classic', flavor: 'classic-era', addonsPath: '/Classic/AddOns', lastScannedAt: null },
       ]);
       if (command === 'list_addons') return Promise.resolve(args?.installationId === 'game' ? [{
         id: 'addon', relativePath: 'Example', status: 'unmanaged', modules: [{ relativePath: 'Example.toc', version: `${version[0]}.${version[1]}`, warnings: [] }],
@@ -712,7 +776,8 @@ describe('add-on layout', () => {
       }] : [{ id: 'unrelated', relativePath: 'Example', status: 'unmanaged', modules: [{ relativePath: 'Example.toc', version: '1.0', warnings: [] }], [targetKey]: { projectId: unrelatedId, version: [1, 0, 0, 0] } }]);
       if (command === 'search_remote_addons') return Promise.resolve([{ provider, id: projectId, name: 'Example', summary: '' }]);
       if (command === 'list_remote_releases') return Promise.resolve([
-        { id: 'new', displayName: 'Latest', ...(provider === 'github' ? { tagName: 'v1.10' } : { displayName: 'v1.10' }), [versionKey]: [1, 10, 0, 0], fileName: zip.name, releaseType: 'release', available: true, updateAssets: [zip], gameVersions: [] },
+        { id: 'incompatible', displayName: 'Classic only', [versionKey]: [2, 0, 0, 0], fileName: classicZip.name, releaseType: 'release', available: true, updateAssets: [classicZip], gameVersions: [], compatibleFlavors: ['classic-era'] },
+        { id: 'new', displayName: 'Latest', ...(provider === 'github' ? { tagName: 'v1.10' } : { displayName: 'v1.10' }), [versionKey]: [1, 10, 0, 0], fileName: zip.name, releaseType: 'release', available: true, updateAssets: provider === 'github' ? [zip, classicZip] : [zip], gameVersions: [], compatibleFlavors: provider === 'github' ? ['retail', 'classic-era'] : ['retail'] },
         { id: 'current', displayName: 'v1.9', tagName: 'v1.9', [versionKey]: [1, 9, 0, 0], fileName: zip.name, releaseType: 'release', available: true, updateAssets: [zip], gameVersions: [] },
         { id: 'old', displayName: 'v1.8', tagName: 'v1.8', [versionKey]: [1, 8, 0, 0], fileName: zip.name, releaseType: 'release', available: true, updateAssets: [zip], gameVersions: [] },
         { id: 'preview', displayName: 'v2.0-beta', fileName: zip.name, releaseType: 'beta', available: true, gameVersions: [] },
@@ -738,6 +803,7 @@ describe('add-on layout', () => {
     expect(container.querySelector('.installed-version')?.textContent).toContain('1.9');
     expect(container.querySelectorAll('.release-update-actions button')).toHaveLength(1);
     expect(container.querySelector('.release-options')?.textContent).toContain('Older than installed');
+    expect(container.querySelector('.release-options')?.textContent).toContain('Incompatible with Retail');
     const selector = container.querySelector<HTMLSelectElement>('select')!;
     await act(async () => { selector.value = 'other'; selector.dispatchEvent(new Event('change', { bubbles: true })); });
     expect(container.querySelectorAll('.release-update-actions button')).toHaveLength(0);

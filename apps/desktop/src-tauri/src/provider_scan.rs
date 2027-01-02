@@ -8,7 +8,7 @@ pub fn scan(
     installation_id: &str,
     refresh_local: bool,
 ) -> Result<(), String> {
-    let (folders, order, revision) = {
+    let (folders, order, revision, flavor) = {
         let mut database = database.lock().map_err(|_| "Database lock failed.")?;
         if refresh_local {
             database
@@ -25,9 +25,9 @@ pub fn scan(
             .filter(|provider| provider.scan_enabled)
             .map(|provider| provider.id)
             .collect::<Vec<_>>();
-        (folders, order, database.provider_revision())
+        (folders, order, database.provider_revision(), database.installation_flavor(installation_id).map_err(|error| error.to_string())?)
     };
-    let checks = providers.check_addons(&folders, &order);
+    let checks = providers.check_addons_for_flavor(&folders, &order, flavor);
     database
         .lock()
         .map_err(|_| "Database lock failed.")?

@@ -32,6 +32,8 @@ pub enum PackageError {
     UpdateFolderMismatch,
     #[error("The ZIP TOC versions do not match the selected release tag.")]
     UpdateVersionMismatch,
+    #[error("The ZIP TOC files do not support the selected installation game flavor.")]
+    UpdateFlavorMismatch,
     #[error("The update could not be fully restored. The original files are retained in the operation backup.")]
     UpdateRecoveryRequired,
 }
@@ -309,6 +311,7 @@ pub fn update_from_zip(
     folders: &BTreeMap<String, String>,
     owners: &BTreeMap<String, (String, String)>,
     release_version: &[u32],
+    flavor: crate::flavor::GameFlavor,
 ) -> Result<(), PackageError> {
     let staging = tempfile::Builder::new().prefix(".wam-update-").tempdir_in(addons_path)?;
     let staged = staging.path().join("new");
@@ -320,7 +323,11 @@ pub fn update_from_zip(
     let scanned = crate::scanner::scan_addons_directory(&staged)
         .map_err(|error| PackageError::UnsafeArchive(error.to_string()))?;
     for folder in scanned.iter().filter(|folder| folders.contains_key(&folder.relative_path)) {
-        let version = folder.modules.iter().map(|module| crate::providers::numeric_version(module.version.as_deref()?))
+        let modules = crate::flavor::modules_for_flavor(&folder.modules, flavor);
+        if modules.is_empty() {
+            return Err(PackageError::UpdateFlavorMismatch);
+        }
+        let version = modules.into_iter().map(|module| crate::providers::numeric_version(module.version.as_deref()?))
             .collect::<Option<Vec<_>>>().and_then(|versions| versions.into_iter().max());
         if version.as_deref() != Some(release_version) {
             return Err(PackageError::UpdateVersionMismatch);

@@ -1,4 +1,5 @@
 mod database;
+mod flavor;
 mod diagnostics;
 mod domain;
 mod paths;
@@ -117,11 +118,16 @@ async fn update_provider_addon(
         };
         let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
         let archive = directory.path().join("update.zip");
-        let release = registry.download_update(provider, &project_id, &release_id, &asset_id, &archive)
+        let flavor = database.lock().map_err(|_| "Database lock failed.")?
+            .installation_flavor(&installation_id).map_err(|error| error.to_string())?;
+        let release = registry.download_update(provider, &project_id, &release_id, &asset_id, flavor, &archive)
             .map_err(|error| error.to_string())?;
         let version = release.github_version.or(release.curseforge_version).ok_or("This release's version cannot be compared.")?;
-        database.lock().map_err(|_| "Database lock failed.")?
-            .update_provider_zip(provider, &installation_id, &project_id, &version, &archive, &backup_root, confirmed_folder_ids.as_deref())
+        let mut database = database.lock().map_err(|_| "Database lock failed.")?;
+        if database.installation_flavor(&installation_id).map_err(|error| error.to_string())? != flavor {
+            return Err("Installation game flavor changed during download. Try again.".to_string());
+        }
+        database.update_provider_zip(provider, &installation_id, &project_id, &version, &archive, &backup_root, confirmed_folder_ids.as_deref())
             .map_err(|error| error.to_string())
     }).await.map_err(|_| "Provider update task failed.".to_string())?
 }
@@ -144,10 +150,11 @@ fn add_installation(
     state: State<'_, AppState>,
     name: String,
     addons_path: String,
+    flavor: flavor::GameFlavor,
 ) -> Result<Installation, String> {
     let database = state.database.lock().map_err(|_| "database lock failed")?;
     database
-        .add_installation(&name, std::path::Path::new(&addons_path))
+        .add_installation(&name, std::path::Path::new(&addons_path), Some(flavor))
         .map_err(|error| error.to_string())
 }
 
@@ -161,6 +168,12 @@ fn rename_installation(
     database
         .rename_installation(&installation_id, &name)
         .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn set_installation_flavor(state: State<'_, AppState>, installation_id: String, flavor: flavor::GameFlavor) -> Result<(), String> {
+    state.database.lock().map_err(|_| "Database lock failed.")?
+        .set_installation_flavor(&installation_id, flavor).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -334,6 +347,7 @@ fn main() {
             validate_addons_directory,
             add_installation,
             rename_installation,
+            set_installation_flavor,
             scan_installation,
             list_addons,
             adopt_addon,

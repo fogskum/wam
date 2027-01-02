@@ -6,6 +6,7 @@ pub struct Installation {
     pub id: String,
     pub name: String,
     pub addons_path: String,
+    pub flavor: crate::flavor::GameFlavor,
     pub last_scanned_at: Option<String>,
 }
 
@@ -55,6 +56,7 @@ pub struct ProviderReference {
     pub provider: String,
     pub project_id: String,
     pub latest_version: Option<String>,
+    pub latest_release_version: Option<Vec<u32>>,
     pub last_checked_at: Option<String>,
     pub last_error: Option<String>,
 }

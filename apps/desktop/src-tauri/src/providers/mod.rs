@@ -7,6 +7,7 @@ use std::sync::Arc;
 use thiserror::Error;
 use std::collections::{BTreeSet, HashMap};
 
+use crate::flavor::{self, GameFlavor};
 use crate::domain::{AddonFolder, FolderStatus, ProviderReference};
 
 use credentials::CredentialStore;
@@ -53,6 +54,8 @@ pub enum ProviderError {
     InvalidUpdate,
     #[error("The ZIP download failed or exceeded its size limit.")]
     DownloadFailed,
+    #[error("The selected release or ZIP asset is incompatible with the installation game flavor.")]
+    IncompatibleFlavor,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -73,6 +76,7 @@ pub struct RemoteRelease {
     pub file_name: String,
     pub release_type: String,
     pub game_versions: Vec<String>,
+    pub compatible_flavors: Vec<GameFlavor>,
     pub available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tag_name: Option<String>,
@@ -89,6 +93,7 @@ pub struct RemoteRelease {
 pub struct UpdateAsset {
     pub id: String,
     pub name: String,
+    pub compatible_flavors: Vec<GameFlavor>,
 }
 
 // Compare stable numeric versions, allowing v prefixes and omitted trailing zeroes.
@@ -108,12 +113,22 @@ trait Provider: Send + Sync {
     fn id(&self) -> &'static str;
     fn search(&self, query: &str) -> Result<Vec<RemoteAddon>, ProviderError>;
     fn releases(&self, addon_id: &str) -> Result<Vec<RemoteRelease>, ProviderError>;
-    fn download_update(&self, _addon_id: &str, _release_id: &str, _asset_id: &str, _destination: &std::path::Path) -> Result<RemoteRelease, ProviderError> {
+    fn download_update(&self, _addon_id: &str, _release_id: &str, _asset_id: &str, _flavor: GameFlavor, _destination: &std::path::Path) -> Result<RemoteRelease, ProviderError> {
         Err(ProviderError::UnsupportedProvider)
     }
     fn latest(&self, addon_id: &str) -> Result<Option<RemoteRelease>, ProviderError> {
         Ok(self.releases(addon_id)?.into_iter().find(|release| release.release_type == "release"))
     }
+    fn latest_for_flavor(&self, addon_id: &str, flavor: GameFlavor) -> Result<Option<RemoteRelease>, ProviderError> {
+        let latest = self.latest(addon_id)?;
+        if latest.as_ref().is_none_or(|release| flavor::permits(&release.compatible_flavors, flavor)) {
+            return Ok(latest);
+        }
+        Ok(self.releases(addon_id)?.into_iter().find(|release| {
+            release.release_type == "release" && flavor::permits(&release.compatible_flavors, flavor)
+        }))
+    }
+
 }
 
 #[derive(Debug, Serialize)]
@@ -170,7 +185,12 @@ impl Registry {
             .map(|provider| provider.as_ref()).ok_or(ProviderError::UnsupportedProvider)
     }
 
+    #[cfg(test)]
     pub fn check_addons(&self, folders: &[AddonFolder], order: &[String]) -> Vec<FolderCheck> {
+        self.check_addons_for_flavor(folders, order, GameFlavor::Retail)
+    }
+
+    pub fn check_addons_for_flavor(&self, folders: &[AddonFolder], order: &[String], flavor: GameFlavor) -> Vec<FolderCheck> {
         let mut cache: HashMap<(String, String), Result<Option<RemoteRelease>, ProviderError>> = HashMap::new();
         let mut blocked: HashMap<String, ProviderError> = HashMap::new();
         let mut checks = Vec::new();
@@ -206,7 +226,7 @@ impl Registry {
                     } else if let Some(error) = blocked.get(&provider) {
                         Err(error.clone())
                     } else {
-                        let result = self.provider(&provider)?.latest(&project);
+                        let result = self.provider(&provider)?.latest_for_flavor(&project, flavor);
                         if let Err(error @ (ProviderError::RateLimited | ProviderError::Authentication
                             | ProviderError::MissingKey | ProviderError::CredentialStore
                             | ProviderError::Timeout | ProviderError::Network)) = &result {
@@ -219,6 +239,7 @@ impl Registry {
                         Some(release) => {
                             reference = Some(ProviderReference {
                                 provider, project_id: project, latest_version: Some(release.display_name),
+                                latest_release_version: release.github_version.or(release.curseforge_version),
                                 last_checked_at: Some(crate::scanner::now()), last_error: None,
                             });
                             return Ok(());
@@ -239,8 +260,8 @@ impl Registry {
         checks
     }
 
-    pub fn download_update(&self, provider: &str, addon_id: &str, release_id: &str, asset_id: &str, destination: &std::path::Path) -> Result<RemoteRelease, ProviderError> {
-        self.provider(provider)?.download_update(addon_id, release_id, asset_id, destination)
+    pub fn download_update(&self, provider: &str, addon_id: &str, release_id: &str, asset_id: &str, flavor: GameFlavor, destination: &std::path::Path) -> Result<RemoteRelease, ProviderError> {
+        self.provider(provider)?.download_update(addon_id, release_id, asset_id, flavor, destination)
     }
 
     pub fn releases(
@@ -256,7 +277,7 @@ impl Registry {
     }
 }
 
-pub fn update_target(folder: &AddonFolder, provider: &str) -> Option<crate::domain::UpdateTarget> {
+pub fn update_target(folder: &AddonFolder, provider: &str, game_flavor: GameFlavor) -> Option<crate::domain::UpdateTarget> {
     if matches!(folder.status, FolderStatus::Missing) || folder.modules.is_empty() { return None; }
     let declared = declared_project(folder, provider).ok()?;
     let saved = folder.provider_ref.as_ref().filter(|saved| saved.provider == provider);
@@ -281,7 +302,7 @@ pub fn update_target(folder: &AddonFolder, provider: &str) -> Option<crate::doma
         .any(|module| module.provider_hints.get("x-part-of").is_some_and(|values| values.iter().any(|name| !name.eq_ignore_ascii_case(&local_name)))) {
         return None;
     }
-    let version = folder.modules.iter().map(|module| numeric_version(module.version.as_deref()?))
+    let version = flavor::modules_for_flavor(&folder.modules, game_flavor).into_iter().map(|module| numeric_version(module.version.as_deref()?))
         .collect::<Option<Vec<_>>>().and_then(|versions| versions.into_iter().max());
     Some(crate::domain::UpdateTarget { project_id, version, local_name, part_of, inferred })
 }
@@ -458,7 +479,9 @@ mod tests {
                 Err(error) => Err(error.clone()),
                 Ok(true) => Ok(Some(RemoteRelease {
                     id: "release-1".into(), display_name: "v2".into(), file_name: "addon.zip".into(),
-                    release_type: "release".into(), game_versions: vec![], available: true, tag_name: None, github_version: None, curseforge_version: None, update_assets: vec![],
+                    release_type: "release".into(), game_versions: vec![], compatible_flavors: vec![], available: true, tag_name: None,
+                    github_version: (self.name == "github").then(|| vec![2, 0, 0, 0]),
+                    curseforge_version: (self.name == "curseforge").then(|| vec![2, 0, 0, 0]), update_assets: vec![],
                 })),
             }
         }
@@ -505,6 +528,7 @@ mod tests {
         let checks = registry.check_addons(&folders, &["github".into(), "curseforge".into()]);
         assert_eq!(checks[0].reference.as_ref().unwrap().provider, "github");
         assert_eq!(checks[1].reference.as_ref().unwrap().provider, "curseforge");
+        assert!(checks.iter().all(|check| check.reference.as_ref().unwrap().latest_release_version == Some(vec![2, 0, 0, 0])));
         assert_eq!(*calls.lock().unwrap(), ["github:owner/x", "github:owner/y", "curseforge:2"]);
         calls.lock().unwrap().clear();
         let checks = registry.check_addons(&folders, &["curseforge".into(), "github".into()]);
@@ -517,7 +541,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let mut addon = folder("X", "## X-GitHub: owner/x\n## X-Curse-Project-ID: 1");
         addon.provider_ref = Some(ProviderReference {
-            provider: "github".into(), project_id: "owner/x".into(), latest_version: Some("v1".into()),
+            provider: "github".into(), project_id: "owner/x".into(), latest_version: Some("v1".into()), latest_release_version: Some(vec![1, 0, 0, 0]),
             last_checked_at: Some("previous".into()), last_error: None,
         });
         let registry = matching_registry(&[], &[("1", Ok(true))], calls.clone());
@@ -530,6 +554,7 @@ mod tests {
             let saved = checks[0].reference.as_ref().unwrap();
             assert_eq!(saved.provider, "github");
             assert_eq!(saved.latest_version.as_deref(), Some("v1"));
+            assert_eq!(saved.latest_release_version, Some(vec![1, 0, 0, 0]));
             assert_eq!(saved.last_checked_at.as_deref(), Some("previous"));
             assert!(saved.last_error.is_some());
             assert_eq!(*calls.lock().unwrap(), ["github:owner/x"]);
@@ -581,7 +606,7 @@ mod tests {
         let registry = matching_registry(&[], &[], calls.clone());
         let mut addon = folder("X", "## X-GitHub: new/project");
         addon.provider_ref = Some(ProviderReference {
-            provider: "github".into(), project_id: "old/project".into(), latest_version: Some("v1".into()),
+            provider: "github".into(), project_id: "old/project".into(), latest_version: Some("v1".into()), latest_release_version: Some(vec![1, 0, 0, 0]),
             last_checked_at: None, last_error: None,
         });
         let checks = registry.check_addons(&[addon], &["github".into(), "curseforge".into()]);
@@ -597,7 +622,7 @@ mod tests {
         std::fs::create_dir_all(addons.join("X")).unwrap();
         std::fs::write(addons.join("X/X.toc"), "## X-GitHub: owner/x").unwrap();
         let mut database = crate::database::Database::open(&root.path().join("db.sqlite")).unwrap();
-        let installation = database.add_installation("Test", &addons).unwrap();
+        let installation = database.add_installation("Test", &addons, None).unwrap();
         database.scan_installation(&installation.id).unwrap();
         let database = Mutex::new(database);
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -625,7 +650,7 @@ mod tests {
                 self.started.send(()).unwrap();
                 self.resume.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5)).unwrap();
                 Ok(Some(RemoteRelease { id: "1".into(), display_name: "v2".into(),
-                    file_name: "".into(), release_type: "release".into(), game_versions: vec![], available: false, tag_name: None, github_version: None, curseforge_version: None, update_assets: vec![] }))
+                    file_name: "".into(), release_type: "release".into(), game_versions: vec![], compatible_flavors: vec![], available: false, tag_name: None, github_version: None, curseforge_version: None, update_assets: vec![] }))
             }
         }
         let root = tempfile::tempdir().unwrap();
@@ -633,7 +658,7 @@ mod tests {
         std::fs::create_dir_all(addons.join("X")).unwrap();
         std::fs::write(addons.join("X/X.toc"), "## X-GitHub: owner/x").unwrap();
         let database = crate::database::Database::open(&root.path().join("db.sqlite")).unwrap();
-        let installation = database.add_installation("Test", &addons).unwrap();
+        let installation = database.add_installation("Test", &addons, None).unwrap();
         let database = Arc::new(Mutex::new(database));
         let (started_tx, started_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();

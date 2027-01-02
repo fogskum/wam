@@ -2,10 +2,72 @@ import { open, save } from '@tauri-apps/plugin-dialog';
 import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 
+const gameFlavors = [
+  ['retail', 'Retail'],
+  ['classic-era', 'Classic Era'],
+  ['classic-progression', 'Classic Progression'],
+  ['classic-tbc', 'Classic: Burning Crusade'],
+  ['classic-wrath', 'Classic: Wrath'],
+  ['classic-cataclysm', 'Classic: Cataclysm'],
+  ['classic-mists', 'Classic: Mists of Pandaria'],
+  ['forever', 'Forever'],
+  ['ptr', 'PTR'],
+  ['beta', 'Beta'],
+] as const;
+
+type GameFlavor = typeof gameFlavors[number][0];
+
+function flavorLabel(flavor: GameFlavor) {
+  return gameFlavors.find(([id]) => id === flavor)?.[1] ?? flavor;
+}
+
+function detectFlavor(path: string): GameFlavor {
+  const components = path.toLowerCase().split(/[\\/]/).reverse();
+  for (const component of components) {
+    switch (component) {
+      case '_retail_': return 'retail';
+      case '_classic_era_': return 'classic-era';
+      case '_classic_': return 'classic-progression';
+      case '_classic_tbc_': return 'classic-tbc';
+      case '_classic_wrath_': return 'classic-wrath';
+      case '_classic_cata_': return 'classic-cataclysm';
+      case '_classic_mists_': return 'classic-mists';
+      case '_forever_':
+      case '_camelot_': return 'forever';
+      case '_ptr_':
+      case '_xptr_':
+      case '_classic_ptr_':
+      case '_classic_era_ptr_': return 'ptr';
+      case '_beta_':
+      case '_classic_beta_': return 'beta';
+    }
+  }
+  return 'retail';
+}
+
+function compatibility(flavors: GameFlavor[] | undefined, target: GameFlavor) {
+  if (!flavors?.length) return 'unknown';
+  return flavors.includes(target) ? 'compatible' : 'incompatible';
+}
+
+function releaseCompatibility(release: RemoteRelease, flavor: GameFlavor) {
+  const reported = compatibility(release.compatibleFlavors, flavor);
+  if (reported !== 'unknown') return reported;
+  if (release.updateAssets?.some((asset) => compatibility(asset.compatibleFlavors, flavor) === 'compatible')) return 'compatible';
+  return 'unknown';
+}
+
+function compatibleAssets(release: RemoteRelease, flavor: GameFlavor) {
+  const assets = release.updateAssets ?? [];
+  const matching = assets.filter((asset) => compatibility(asset.compatibleFlavors, flavor) === 'compatible');
+  return matching.length ? matching : assets.filter((asset) => compatibility(asset.compatibleFlavors, flavor) === 'unknown');
+}
+
 interface Installation {
   id: string;
   name: string;
   addonsPath: string;
+  flavor: GameFlavor;
   lastScannedAt: string | null;
 }
 
@@ -19,6 +81,7 @@ interface AddonFolder {
     provider: string;
     projectId: string;
     latestVersion: string | null;
+    latestReleaseVersion?: number[] | null;
     lastCheckedAt: string | null;
     lastError: string | null;
   } | null;
@@ -80,11 +143,12 @@ interface RemoteRelease {
   fileName: string;
   releaseType: string;
   gameVersions: string[];
+  compatibleFlavors?: GameFlavor[];
   available: boolean;
   tagName?: string;
   githubVersion?: number[];
   curseforgeVersion?: number[];
-  updateAssets?: { id: string; name: string }[];
+  updateAssets?: { id: string; name: string; compatibleFlavors?: GameFlavor[] }[];
 }
 
 function updateTarget(addon: AddonFolder, provider: string) {
@@ -120,6 +184,19 @@ function compareVersions(left: number[], right: number[]): number {
   return 0;
 }
 
+function compareReleaseVersion(targets: AddonFolder[], provider: string, remote: number[] | null | undefined) {
+  if (!remote || targets.length === 0) return null;
+  const versions = targets.flatMap((addon) => {
+    const version = updateTarget(addon, provider)?.version;
+    return version ? [version] : [];
+  });
+  if (versions.length !== targets.length) return null;
+  const comparisons = versions.map((version) => compareVersions(version, remote));
+  if (comparisons.some((comparison) => comparison > 0)) return 'older';
+  if (comparisons.some((comparison) => comparison < 0)) return 'newer';
+  return 'installed';
+}
+
 interface AddonOperation {
   id: string;
   installationId: string;
@@ -148,6 +225,8 @@ export default function App() {
   const [addonSearch, setAddonSearch] = useState('');
   const [nameForm, setNameForm] = useState<InstallationNameForm | null>(null);
   const [installationName, setInstallationName] = useState('');
+  const [installationFlavor, setInstallationFlavor] = useState<GameFlavor>('retail');
+  const [savingFlavor, setSavingFlavor] = useState(false);
   const [nameError, setNameError] = useState<{ message: string; invalidName: boolean } | null>(null);
   const [savingName, setSavingName] = useState(false);
   const [hasCurseForgeKey, setHasCurseForgeKey] = useState<boolean | null>(null);
@@ -187,6 +266,7 @@ export default function App() {
   const inventoryRequest = useRef(0);
   const providerListRef = useRef<HTMLOListElement>(null);
   const providerFocus = useRef<{ id: string; direction: -1 | 1 } | null>(null);
+  const selectedFlavor = installations.find((item) => item.id === selectedId)?.flavor ?? 'retail';
   const selectedProvider = selectedRemoteAddon?.provider.toLowerCase() ?? '';
   const updateTargets = selectedRemoteAddon ? updateCandidates(addons, selectedProvider, selectedRemoteAddon.id.toLowerCase()) : [];
   const inferredMatch = updateTargets.some((addon) => updateTarget(addon, selectedProvider)?.inferred);
@@ -196,21 +276,20 @@ export default function App() {
 
   function releaseComparison(release: RemoteRelease) {
     const remote = selectedProvider === 'github' ? release.githubVersion : release.curseforgeVersion;
-    if (!selectedId || !remote || updateTargets.length === 0) return null;
-    const versions = updateTargets.flatMap((addon) => {
-      const version = updateTarget(addon, selectedProvider)?.version;
-      return version ? [version] : [];
-    });
-    if (versions.length !== updateTargets.length) return null;
-    const comparisons = versions.map((version) => compareVersions(version, remote));
-    if (comparisons.some((comparison) => comparison > 0)) return 'older';
-    if (comparisons.some((comparison) => comparison < 0)) return 'newer';
-    return 'installed';
+    return selectedId && releaseCompatibility(release, selectedFlavor) !== 'incompatible' ? compareReleaseVersion(updateTargets, selectedProvider, remote) : null;
   }
 
   function canUpdateRelease(release: RemoteRelease) {
-    return releaseComparison(release) === 'newer' && release.available && !!release.updateAssets?.length;
+    return releaseComparison(release) === 'newer' && release.available && compatibleAssets(release, selectedFlavor).length > 0;
   }
+
+  const availableUpdates = new Set(addons.filter((addon) => {
+    const reference = addon.providerRef;
+    if (addon.status === 'missing' || !reference?.latestReleaseVersion) return false;
+    const targets = updateCandidates(addons, reference.provider, reference.projectId);
+    return targets.some((target) => target.id === addon.id)
+      && compareReleaseVersion(targets, reference.provider, reference.latestReleaseVersion) === 'newer';
+  }).map((addon) => addon.id));
 
   const searchTerm = addonSearch.trim().toLowerCase();
   const filteredAddons = addons.filter((addon) => {
@@ -227,7 +306,7 @@ export default function App() {
         module.relativePath,
       ]),
     ].some((value) => value?.toLowerCase().includes(searchTerm));
-  });
+  }).sort((left, right) => Number(availableUpdates.has(right.id)) - Number(availableUpdates.has(left.id)));
 
   useEffect(() => {
     if (nameForm) {
@@ -252,12 +331,6 @@ export default function App() {
     (preferred && !preferred.disabled ? preferred : Array.from(buttons ?? []).find((item) => !item.disabled))?.focus();
     providerFocus.current = null;
   }, [providers, savingProviders]);
-
-  async function refresh() {
-    const items = await invoke<Installation[]>('list_installations');
-    setInstallations(items);
-    if (!selectedId && items.length > 0) setSelectedId(items[0].id);
-  }
 
   async function refreshInventory(installationId: string) {
     if (selectedInstallation.current !== installationId) return false;
@@ -438,8 +511,19 @@ export default function App() {
     }
   }
 
+  function viewInstalledUpdate(addon: AddonFolder) {
+    const reference = addon.providerRef;
+    if (!reference) return;
+    setPage('discover');
+    void selectRemoteAddon({
+      provider: reference.provider, id: reference.projectId,
+      name: addon.modules[0]?.title ?? addon.relativePath, summary: '', websiteUrl: null,
+    });
+  }
+
   async function updateRemoteAddon(release: RemoteRelease, assetId: string) {
-    if (!selectedId || !selectedRemoteAddon || updateInProgress.current || !canUpdateRelease(release)) return;
+    if (!selectedId || !selectedRemoteAddon || savingFlavor || updateInProgress.current || !canUpdateRelease(release)
+      || !compatibleAssets(release, selectedFlavor).some((asset) => asset.id === assetId)) return;
     const installationId = selectedId;
     const projectId = selectedRemoteAddon.id;
     if (inferredMatch && !window.confirm(`Update ${updateTargets.map((addon) => addon.relativePath).join(', ')} from ${providerLabel(selectedProvider)} project ${projectId}?\n\nConfirm that these installed add-ons belong to this project.`)) return;
@@ -519,10 +603,32 @@ export default function App() {
       const selected = await open({ directory: true, multiple: false, title: 'Select WoW AddOns directory' });
       if (typeof selected !== 'string') return;
       setInstallationName('');
+      setInstallationFlavor(detectFlavor(selected));
       setNameError(null);
       setNameForm({ mode: 'add', addonsPath: selected });
     } catch (cause) {
       setError(String(cause));
+    }
+  }
+
+  async function changeInstallationFlavor(flavor: GameFlavor) {
+    if (!selectedId || flavor === selectedFlavor || savingFlavor || updating) return;
+    const installationId = selectedId;
+    setSavingFlavor(true);
+    setError(null);
+    try {
+      await invoke('set_installation_flavor', { installationId, flavor });
+      setInstallations((items) => items.map((item) => item.id === installationId ? { ...item, flavor } : item));
+      if (selectedInstallation.current === installationId) {
+        setAddons((items) => items.map((addon) => addon.providerRef ? {
+          ...addon, providerRef: { ...addon.providerRef, latestVersion: null, latestReleaseVersion: null, lastCheckedAt: null, lastError: null },
+        } : addon));
+      }
+      await refreshAfterMutation(installationId);
+    } catch (cause) {
+      if (selectedInstallation.current === installationId) setError(String(cause));
+    } finally {
+      setSavingFlavor(false);
     }
   }
 
@@ -569,6 +675,7 @@ export default function App() {
         const installation = await invoke<Installation>('add_installation', {
           name,
           addonsPath: nameForm.addonsPath,
+          flavor: installationFlavor,
         });
         installationAdded = true;
         const alreadyAdded = installations.some((item) => item.id === installation.id);
@@ -638,7 +745,19 @@ export default function App() {
   }
 
   useEffect(() => {
-    refresh().catch((cause) => setError(String(cause)));
+    let active = true;
+    invoke<Installation[]>('list_installations').then((items) => {
+      if (!active) return;
+      setInstallations(items);
+      if (items.length === 0) return;
+      selectedInstallation.current = items[0].id;
+      setSelectedId(items[0].id);
+      // The inventory remains usable while the startup checks run through the existing scan queue.
+      for (const installation of items) void scanInstallation(installation.id);
+    }).catch((cause) => {
+      if (active) setError(String(cause));
+    });
+    return () => { active = false; };
   }, []);
 
   useEffect(() => {
@@ -714,6 +833,12 @@ export default function App() {
               ))}
             </select>
           </label>
+          <label>
+            Game flavour
+            <select value={selectedFlavor} onChange={(event) => void changeInstallationFlavor(event.target.value as GameFlavor)} disabled={!selectedId || !!nameForm || savingFlavor || updating}>
+              {gameFlavors.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            </select>
+          </label>
           <div className="topbar-actions">
             <button ref={renameButtonRef} className="secondary-button" onClick={startRename} disabled={!selectedId || !!nameForm}>Rename</button>
             <button className="secondary-button" onClick={exportDiagnostics}>Export diagnostics</button>
@@ -738,6 +863,14 @@ export default function App() {
               />
               {nameError && <span id="installation-name-error" className="name-error" role="alert">{nameError.message}</span>}
             </div>
+            {nameForm.mode === 'add' && (
+              <div className="installation-name-field">
+                <label htmlFor="installation-flavor">Game flavour</label>
+                <select id="installation-flavor" value={installationFlavor} onChange={(event) => setInstallationFlavor(event.target.value as GameFlavor)} disabled={savingName}>
+                  {gameFlavors.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+                </select>
+              </div>
+            )}
             <div className="installation-name-actions">
               <button type="submit" className="primary-button" disabled={savingName}>Save</button>
               <button type="button" className="secondary-button" onClick={() => closeNameForm(nameForm.mode)} disabled={savingName}>Cancel</button>
@@ -749,7 +882,7 @@ export default function App() {
             <header className="discover-heading">
               <div>
                 <h1 id="discover-title">Discover add-ons</h1>
-                <p>Search providers in priority order and view releases. GitHub prioritizes WoW topics and Lua, then checks top results for .toc files and ZIP releases. Matches are not verified for compatibility. GitHub and CurseForge updates are available for matched installed add-ons. New add-ons require a local ZIP.</p>
+                <p>Search providers in priority order and view releases. GitHub prioritizes WoW topics and Lua, then checks top results for .toc files and ZIP releases. Release metadata is matched to the selected installation’s game flavour. GitHub and CurseForge updates are available for matched installed add-ons. New add-ons require a local ZIP.</p>
               </div>
               <span className="provider-badge">GitHub · CurseForge</span>
             </header>
@@ -830,7 +963,7 @@ export default function App() {
             {selectedRemoteAddon && (
               <section className="release-panel" aria-labelledby="release-title">
                 <h2 id="release-title">Releases for {selectedRemoteAddon.name}</h2>
-                <p className="compatibility-note">Reported game versions are provider metadata only; compatibility with the selected game flavour is not verified.</p>
+                <p className="compatibility-note">Releases for {flavorLabel(selectedFlavor)}. Compatibility is based on reported game versions or ZIP names; unknown releases require manual review.</p>
                 {updateTargets.length > 0 && (
                   <p className="installed-version">
                     Installed version{new Set(installedVersions).size > 1 ? 's' : ''}: {Array.from(new Set(installedVersions)).join(', ') || 'Unknown'}
@@ -853,13 +986,19 @@ export default function App() {
                 )}
                 {remoteReleases.length > 0 && (
                   <ul className="release-options">
-                    {remoteReleases.map((release) => (
+                    {[...remoteReleases].sort((left, right) => {
+                      const rank = (release: RemoteRelease) => ({ compatible: 0, unknown: 1, incompatible: 2 })[releaseCompatibility(release, selectedFlavor)];
+                      return rank(left) - rank(right);
+                    }).map((release) => (
                       <li className="release-option" key={release.id}>
                         <span className="release-option-content">
                           <strong>{release.displayName}</strong>
                           {release.tagName && release.tagName !== release.displayName && <span>Tag: {release.tagName}</span>}
                           <span>{release.releaseType} · {release.fileName}</span>
                           <span>Reported game versions: {release.gameVersions.length ? release.gameVersions.join(', ') : 'Not specified'}</span>
+                          {releaseCompatibility(release, selectedFlavor) === 'compatible' && <span className="update-available">Compatible with {flavorLabel(selectedFlavor)}</span>}
+                          {releaseCompatibility(release, selectedFlavor) === 'incompatible' && <span className="unavailable-label">Incompatible with {flavorLabel(selectedFlavor)}</span>}
+                          {releaseCompatibility(release, selectedFlavor) === 'unknown' && <span className="release-version-status">Game flavour compatibility unknown</span>}
                           {!release.available && <span className="unavailable-label">Download availability not confirmed</span>}
                         </span>
                         {releaseComparison(release) === 'installed' && <span className="release-version-status">Installed version</span>}
@@ -867,11 +1006,11 @@ export default function App() {
                         {releaseComparison(release) === 'newer' && (
                           <div className="release-update-actions">
                             <span className="update-available">Update available</span>
-                            {!canUpdateRelease(release) && <span className="release-version-status">No downloadable update ZIP available</span>}
-                            {canUpdateRelease(release) && release.updateAssets?.map((asset) => (
-                              <button key={asset.id} className="primary-button" type="button" disabled={updating}
+                            {!canUpdateRelease(release) && <span className="release-version-status">No compatible downloadable update ZIP available</span>}
+                            {canUpdateRelease(release) && compatibleAssets(release, selectedFlavor).map((asset) => (
+                              <button key={asset.id} className="primary-button" type="button" disabled={updating || savingFlavor}
                                 onClick={() => updateRemoteAddon(release, asset.id)}>
-                                {release.updateAssets?.length === 1 ? `Update to ${release.tagName ?? release.displayName}` : `Update using ${asset.name}`}
+                                {compatibleAssets(release, selectedFlavor).length === 1 ? `Update to ${release.tagName ?? release.displayName}` : `Update using ${asset.name}`}
                               </button>
                             ))}
                           </div>
@@ -1009,6 +1148,7 @@ export default function App() {
                   </div>
                   <span className={`status status-${addon.status.toLowerCase()}`}>{addon.status}</span>
                 </div>
+                {availableUpdates.has(addon.id) && <span className="update-available addon-update-state">Update available</span>}
                 {addon.newSincePreviousScan && <span className="new-state">New</span>}
                 <p className="folder-name">{addon.relativePath}</p>
                 {addon.providerRef && (
@@ -1016,12 +1156,15 @@ export default function App() {
                     <span>{addon.providerRef.projectId}</span>
                     <span>Latest release: {addon.providerRef.latestVersion ?? 'Not available'}</span>
                     {addon.providerRef.lastCheckedAt && <span>Last successful check: <time dateTime={addon.providerRef.lastCheckedAt}>{addon.providerRef.lastCheckedAt}</time></span>}
-                    <small>Provider metadata only; game compatibility and update availability are not verified.</small>
+                    <small>Latest release for the assigned game flavour, where reported.</small>
                     {addon.providerRef.lastError && <span className="discover-error" role="note">Release check failed: {addon.providerRef.lastError}</span>}
                   </div>
                 )}
               </div>
               <div className="addon-actions">
+                {availableUpdates.has(addon.id) && addon.providerRef && (
+                  <button className="primary-button" type="button" onClick={() => viewInstalledUpdate(addon)}>View update</button>
+                )}
                 {addon.status === 'unmanaged' && (
                   <button className="secondary-button adopt-button" onClick={() => adoptAddon(addon.id)}>
                     Adopt add-on

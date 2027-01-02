@@ -8,6 +8,7 @@ use std::fs;
 use std::path::Component;
 
 use crate::domain::{AddonFolder, AddonOperation, FolderStatus, Installation, ManagedPackage, TocModule, ProviderReference};
+use crate::flavor::GameFlavor;
 use crate::providers::{FolderCheck, ProviderInfo, PROVIDERS};
 use crate::package_manager::{
     install_from_zip, remove_managed_folders, restore_backup, set_disabled, top_level_folders, PackageError,
@@ -17,6 +18,8 @@ use crate::scanner::{now, scan_addons_directory, validate_addons_directory, new_
 const MIGRATION_001: &str = include_str!("../migrations/001_initial.sql");
 const MIGRATION_002: &str = include_str!("../migrations/002_phase2.sql");
 const MIGRATION_004: &str = include_str!("../migrations/004_provider_scans.sql");
+const MIGRATION_006: &str = include_str!("../migrations/006_installation_flavors.sql");
+const MIGRATION_005: &str = include_str!("../migrations/005_release_versions.sql");
 const MIGRATION_003: &str = include_str!("../migrations/003_providers.sql");
 
 #[derive(Debug, Error)]
@@ -29,6 +32,8 @@ pub enum DatabaseError {
     Json(#[from] serde_json::Error),
     #[error("Installation name cannot be empty.")]
     InvalidInstallationName,
+    #[error("Invalid installation game flavor.")]
+    InvalidInstallationFlavor,
     #[error("Installation not found.")]
     InstallationNotFound,
     #[error("package operation failed: {0}")]
@@ -77,11 +82,24 @@ impl Database {
         let migrated: i64 = if has_schema {
             connection.query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version", [], |row| row.get(0))?
         } else { 0 };
-        if migrated > 4 { return Err(DatabaseError::UnsupportedSchema); }
-        for (version, sql) in [(1, MIGRATION_001), (2, MIGRATION_002), (3, MIGRATION_003), (4, MIGRATION_004)] {
+        if migrated > 6 { return Err(DatabaseError::UnsupportedSchema); }
+        for (version, sql) in [(1, MIGRATION_001), (2, MIGRATION_002), (3, MIGRATION_003), (4, MIGRATION_004), (5, MIGRATION_005), (6, MIGRATION_006)] {
             if migrated < version {
                 let transaction = connection.transaction()?;
                 transaction.execute_batch(sql)?;
+                if version == 6 {
+                    let installations = {
+                        let mut statement = transaction.prepare("SELECT id, addons_path FROM game_installations")?;
+                        let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+                        rows.collect::<Result<Vec<_>, _>>()?
+                    };
+                    for (id, path) in installations {
+                        transaction.execute("UPDATE game_installations SET flavor = ?1 WHERE id = ?2",
+                            params![GameFlavor::detect(Path::new(&path)).as_str(), id])?;
+                    }
+                    // Cached versions were selected before flavor compatibility was available.
+                    transaction.execute("UPDATE addon_provider_refs SET latest_version = NULL, latest_release_version = NULL, last_checked_at = NULL, last_error = NULL", [])?;
+                }
                 transaction.commit()?;
             }
         }
@@ -90,7 +108,7 @@ impl Database {
 
     pub fn list_installations(&self) -> Result<Vec<Installation>, DatabaseError> {
         let mut statement = self.connection.prepare(
-            "SELECT id, name, addons_path, last_scanned_at FROM game_installations ORDER BY created_at",
+            "SELECT id, name, addons_path, last_scanned_at, flavor FROM game_installations ORDER BY created_at",
         )?;
         let rows = statement.query_map([], |row| {
             Ok(Installation {
@@ -98,6 +116,7 @@ impl Database {
                 name: row.get(1)?,
                 addons_path: row.get(2)?,
                 last_scanned_at: row.get(3)?,
+                flavor: GameFlavor::parse(&row.get::<_, String>(4)?).ok_or(rusqlite::Error::InvalidQuery)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(DatabaseError::from)
@@ -107,12 +126,13 @@ impl Database {
         &self,
         name: &str,
         addons_path: &Path,
+        flavor: Option<GameFlavor>,
     ) -> Result<Installation, DatabaseError> {
         let name = validate_installation_name(name)?;
         let canonical = validate_addons_directory(addons_path)?;
         let canonical_text = canonical.to_string_lossy().to_string();
         let existing = self.connection.query_row(
-            "SELECT id, name, addons_path, last_scanned_at FROM game_installations WHERE addons_path = ?1",
+            "SELECT id, name, addons_path, last_scanned_at, flavor FROM game_installations WHERE addons_path = ?1",
             [&canonical_text],
             |row| {
                 Ok(Installation {
@@ -120,6 +140,7 @@ impl Database {
                     name: row.get(1)?,
                     addons_path: row.get(2)?,
                     last_scanned_at: row.get(3)?,
+                    flavor: GameFlavor::parse(&row.get::<_, String>(4)?).ok_or(rusqlite::Error::InvalidQuery)?,
                 })
             },
         ).optional()?;
@@ -129,14 +150,15 @@ impl Database {
         let installation = Installation {
             id: new_id(),
             name: name.to_string(),
+            flavor: flavor.unwrap_or_else(|| GameFlavor::detect(&canonical)),
             addons_path: canonical_text,
             last_scanned_at: None,
         };
         let timestamp = now();
         self.connection.execute(
-            "INSERT INTO game_installations (id, name, addons_path, created_at, last_scanned_at)
-             VALUES (?1, ?2, ?3, ?4, NULL)",
-            params![installation.id, installation.name, installation.addons_path, timestamp],
+            "INSERT INTO game_installations (id, name, addons_path, created_at, last_scanned_at, flavor)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+            params![installation.id, installation.name, installation.addons_path, timestamp, installation.flavor.as_str()],
         )?;
         Ok(installation)
     }
@@ -150,6 +172,23 @@ impl Database {
         if changed == 0 {
             return Err(DatabaseError::InstallationNotFound);
         }
+        Ok(())
+    }
+
+    pub fn installation_flavor(&self, installation_id: &str) -> Result<GameFlavor, DatabaseError> {
+        let value: String = self.connection.query_row(
+            "SELECT flavor FROM game_installations WHERE id = ?1", [installation_id], |row| row.get(0),
+        ).optional()?.ok_or(DatabaseError::InstallationNotFound)?;
+        GameFlavor::parse(&value).ok_or(DatabaseError::InvalidInstallationFlavor)
+    }
+
+    pub fn set_installation_flavor(&mut self, installation_id: &str, flavor: GameFlavor) -> Result<(), DatabaseError> {
+        if self.installation_flavor(installation_id)? == flavor { return Ok(()); }
+        let transaction = self.connection.transaction()?;
+        transaction.execute("UPDATE game_installations SET flavor = ?1 WHERE id = ?2", params![flavor.as_str(), installation_id])?;
+        transaction.execute("UPDATE addon_provider_refs SET latest_version = NULL, latest_release_version = NULL, last_checked_at = NULL, last_error = NULL WHERE installation_id = ?1", [installation_id])?;
+        transaction.commit()?;
+        self.provider_revision += 1;
         Ok(())
     }
 
@@ -223,6 +262,7 @@ impl Database {
     }
 
     pub fn list_addons(&self, installation_id: &str) -> Result<Vec<AddonFolder>, DatabaseError> {
+        let flavor = self.installation_flavor(installation_id)?;
         let mut statement = self.connection.prepare(
             "SELECT id, relative_path, adopted_at, present_in_latest_scan, newly_seen
              FROM addon_folders WHERE installation_id = ?1
@@ -259,8 +299,8 @@ impl Database {
                 github_update: None,
                 curseforge_update: None,
             };
-            folder.github_update = crate::providers::update_target(&folder, "github");
-            folder.curseforge_update = crate::providers::update_target(&folder, "curseforge");
+            folder.github_update = crate::providers::update_target(&folder, "github", flavor);
+            folder.curseforge_update = crate::providers::update_target(&folder, "curseforge", flavor);
             for target in [&mut folder.github_update, &mut folder.curseforge_update].into_iter().flatten() {
                 if let Some(base) = folder.relative_path.strip_suffix(".wam-disabled") {
                     if managed.iter().any(|package| !package.enabled && package.folders.iter().any(|name| name == base)) {
@@ -362,12 +402,13 @@ impl Database {
 
     fn provider_reference(&self, installation: &str, path: &str) -> Result<Option<ProviderReference>, DatabaseError> {
         Ok(self.connection.query_row(
-            "SELECT provider, project_id, latest_version, last_checked_at, last_error
+            "SELECT provider, project_id, latest_version, last_checked_at, last_error, latest_release_version
              FROM addon_provider_refs WHERE installation_id = ?1 AND folder_key = ?2",
             params![installation, path],
             |row| Ok(ProviderReference {
                 provider: row.get(0)?, project_id: row.get(1)?, latest_version: row.get(2)?,
                 last_checked_at: row.get(3)?, last_error: row.get(4)?,
+                latest_release_version: row.get::<_, Option<String>>(5)?.and_then(|version| crate::providers::numeric_version(&version)),
             }),
         ).optional()?)
     }
@@ -394,14 +435,15 @@ impl Database {
                 )?;
                 transaction.execute(
                     "INSERT INTO addon_provider_refs
-                     (installation_id, folder_key, provider, project_id, latest_version, last_checked_at, last_error)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     (installation_id, folder_key, provider, project_id, latest_version, last_checked_at, last_error, latest_release_version)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                      ON CONFLICT(installation_id, folder_key) DO UPDATE SET
                      provider = excluded.provider, project_id = excluded.project_id,
                      latest_version = excluded.latest_version, last_checked_at = excluded.last_checked_at,
-                     last_error = excluded.last_error",
+                     last_error = excluded.last_error, latest_release_version = excluded.latest_release_version",
                     params![installation_id, path, reference.provider,
-                        reference.project_id, reference.latest_version, reference.last_checked_at, reference.last_error],
+                        reference.project_id, reference.latest_version, reference.last_checked_at, reference.last_error,
+                        reference.latest_release_version.as_ref().map(|version| version.iter().map(u32::to_string).collect::<Vec<_>>().join("."))],
                 )?;
             }
         }
@@ -598,7 +640,8 @@ impl Database {
             Some(&backup_path.to_string_lossy()),
         )?;
         self.provider_revision += 1;
-        match crate::package_manager::update_from_zip(archive_path, &addons_path, &backup_path, &folders, &owners, release_version) {
+        let flavor = self.installation_flavor(installation_id)?;
+        match crate::package_manager::update_from_zip(archive_path, &addons_path, &backup_path, &folders, &owners, release_version, flavor) {
             Ok(()) => {
                 self.finish_operation(&operation_id, "Completed", &format!("Updated {provider_name} project {project_id}; backup retained"))?;
                 self.scan_installation(installation_id)?;
@@ -991,15 +1034,15 @@ mod tests {
         fs::write(addon.join("obsolete.lua"), "old").unwrap();
         fs::write(addons.join("Unrelated/Unrelated.toc"), "## Version: 9.0").unwrap();
         let mut database = Database::open(&root.path().join("db.sqlite")).unwrap();
-        let installation = database.add_installation("Test", &addons).unwrap();
+        let installation = database.add_installation("Test", &addons, None).unwrap();
         database.scan_installation(&installation.id).unwrap();
         let version = vec![1, 10, 0, 0];
         let archive = root.path().join("release.zip");
-        let write_zip = |extra: bool, tag: &str| {
+        let write_zip = |extra: bool, tag: &str, interface: &str| {
             let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
             zip.add_directory("Example/", zip::write::SimpleFileOptions::default()).unwrap();
             zip.start_file("Example/Example.toc", zip::write::SimpleFileOptions::default()).unwrap();
-            write!(zip, "## {header}: {project}\n## Version: {tag}\n").unwrap();
+            write!(zip, "## {header}: {project}\n## Version: {tag}\n## Interface: {interface}\n").unwrap();
             zip.start_file("Example/new.lua", zip::write::SimpleFileOptions::default()).unwrap();
             zip.write_all(b"new").unwrap();
             if extra {
@@ -1008,13 +1051,17 @@ mod tests {
             }
             zip.finish().unwrap();
         };
-        write_zip(true, "1.10");
+        write_zip(true, "1.10", "120100");
         assert!(database.update_provider_zip(provider, &installation.id, project, &version, &archive, root.path(), None).is_err());
         assert_eq!(fs::read_to_string(addon.join("Example.toc")).unwrap(), original);
-        write_zip(false, "1.9");
+        write_zip(false, "1.9", "120100");
         assert!(database.update_provider_zip(provider, &installation.id, project, &version, &archive, root.path(), None).is_err());
         assert!(addon.join("obsolete.lua").exists());
-        write_zip(false, "1.10");
+        write_zip(false, "1.10", "11500");
+        assert!(matches!(database.update_provider_zip(provider, &installation.id, project, &version, &archive, root.path(), None),
+            Err(super::DatabaseError::Package(crate::package_manager::PackageError::UpdateFlavorMismatch))));
+        assert_eq!(fs::read_to_string(addon.join("Example.toc")).unwrap(), original);
+        write_zip(false, "1.10", "120100");
         database.update_provider_zip(provider, &installation.id, project, &version, &archive, root.path(), None).unwrap();
         assert!(!addon.join("obsolete.lua").exists());
         assert!(addon.join("new.lua").exists());
@@ -1048,7 +1095,7 @@ mod tests {
         fs::create_dir_all(addons.join("Skycoat_Unrelated")).unwrap();
         fs::write(addons.join("Skycoat_Unrelated/Test.toc"), "## Version: 1.0.4").unwrap();
         let mut database = Database::open(&root.path().join("db.sqlite")).unwrap();
-        let installation = database.add_installation("Forever", &addons).unwrap();
+        let installation = database.add_installation("Forever", &addons, None).unwrap();
         database.scan_installation(&installation.id).unwrap();
         let folders = database.list_addons(&installation.id).unwrap();
         let matches = crate::providers::update_candidates(&folders, "github", "simonjacknine/skycoat");
@@ -1093,7 +1140,7 @@ mod tests {
         };
         write_zip("1.0");
         let mut database = Database::open(&root.path().join("db.sqlite")).unwrap();
-        let installation = database.add_installation("Test", &addons).unwrap();
+        let installation = database.add_installation("Test", &addons, None).unwrap();
         let package = database.install_local_zip(&installation.id, &archive, root.path(), None).unwrap();
         database.set_local_package_enabled(&package.id, false).unwrap();
         write_zip("2.0");
@@ -1114,24 +1161,39 @@ mod tests {
 
     #[test]
     fn provider_migration_upgrades_existing_databases_and_reopens_without_data_loss() {
-        for version in [0, 1, 2, 3] {
+        for version in [0, 1, 2, 3, 4, 5] {
             let root = tempdir().unwrap();
             let path = root.path().join("db.sqlite");
             if version > 0 {
                 let connection = rusqlite::Connection::open(&path).unwrap();
                 connection.execute_batch(super::MIGRATION_001).unwrap();
                 connection.execute(
-                    "INSERT INTO game_installations (id, name, addons_path, created_at) VALUES ('old', 'Existing', '/existing', 'before')", [],
+                    "INSERT INTO game_installations (id, name, addons_path, created_at) VALUES ('old', 'Existing', '/wow/_classic_era_/Interface/AddOns', 'before')", [],
                 ).unwrap();
                 if version >= 2 { connection.execute_batch(super::MIGRATION_002).unwrap(); }
-                if version == 3 { connection.execute_batch(super::MIGRATION_003).unwrap(); }
+                if version >= 3 {
+                    connection.execute_batch(super::MIGRATION_003).unwrap();
+                    connection.execute(
+                        "INSERT INTO addon_provider_refs (installation_id, folder_key, provider, project_id, latest_version)
+                         VALUES ('old', 'Example', 'github', 'owner/example', 'v2')", [],
+                    ).unwrap();
+                }
+                if version >= 4 { connection.execute_batch(super::MIGRATION_004).unwrap(); }
+                if version == 5 { connection.execute_batch(super::MIGRATION_005).unwrap(); }
             }
             let database = Database::open(&path).unwrap();
             let schema: i64 = database.connection.query_row("SELECT MAX(version) FROM schema_version", [], |row| row.get(0)).unwrap();
-            assert_eq!(schema, 4);
+            assert_eq!(schema, 6);
             assert!(database.list_providers().unwrap().iter().all(|p| p.scan_enabled));
             assert_eq!(database.list_installations().unwrap().len(), usize::from(version > 0));
+            if version > 0 { assert_eq!(database.installation_flavor("old").unwrap(), super::GameFlavor::ClassicEra); }
             assert_eq!(database.list_providers().unwrap()[0].id, "github");
+            if version >= 3 {
+                let reference = database.provider_reference("old", "Example").unwrap().unwrap();
+                assert_eq!(reference.project_id, "owner/example");
+                assert_eq!(reference.latest_version, None);
+                assert_eq!(reference.latest_release_version, None);
+            }
             drop(database);
             assert_eq!(Database::open(&path).unwrap().list_providers().unwrap().len(), 2);
         }
@@ -1190,7 +1252,7 @@ mod tests {
         zip.finish().unwrap();
         let path = root.path().join("db.sqlite");
         let mut database = Database::open(&path).unwrap();
-        let installation = database.add_installation("Test", &addons).unwrap();
+        let installation = database.add_installation("Test", &addons, None).unwrap();
         let package = database.install_local_zip(&installation.id, &archive, &root.path().join("backups"), None).unwrap();
         let folder = database.list_addons(&installation.id).unwrap().remove(0);
         assert_eq!(folder.modules[0].provider_hints["x-github"], ["Owner/Example"]);
@@ -1198,7 +1260,7 @@ mod tests {
             folder_id: folder.id,
             reference: Some(ProviderReference {
                 provider: "github".into(), project_id: "owner/example".into(),
-                latest_version: Some("v2".into()), last_checked_at: Some("checked".into()), last_error: None,
+                latest_version: Some("v2".into()), latest_release_version: Some(vec![2, 0, 0, 0]), last_checked_at: Some("checked".into()), last_error: None,
             }), error: None,
         }]).unwrap();
         drop(database);
@@ -1211,6 +1273,7 @@ mod tests {
             assert_eq!(reference.provider, "github");
             assert_eq!(reference.project_id, "owner/example");
             assert_eq!(reference.latest_version.as_deref(), Some("v2"));
+            assert_eq!(reference.latest_release_version, Some(vec![2, 0, 0, 0]));
         }
         fs::create_dir(addons.join("Example.wam-disabled")).unwrap();
         assert!(matches!(database.set_local_package_enabled(&package.id, false),
@@ -1230,14 +1293,14 @@ mod tests {
         fs::create_dir_all(addons.join("Example.wam-disabled")).unwrap();
         let path = root.path().join("db.sqlite");
         let mut database = Database::open(&path).unwrap();
-        let installation = database.add_installation("Test", &addons).unwrap();
+        let installation = database.add_installation("Test", &addons, None).unwrap();
         database.scan_installation(&installation.id).unwrap();
         let checks: Vec<_> = database.list_addons(&installation.id).unwrap().into_iter().map(|folder| {
             super::FolderCheck {
                 folder_id: folder.id,
                 reference: Some(crate::domain::ProviderReference {
                     provider: "github".into(), project_id: format!("owner/{}", folder.relative_path),
-                    latest_version: Some("v1".into()), last_checked_at: None, last_error: None,
+                    latest_version: Some("v1".into()), latest_release_version: None, last_checked_at: None, last_error: None,
                 }), error: None,
             }
         }).collect();
@@ -1264,8 +1327,10 @@ mod tests {
         let database_path = root.path().join("test.sqlite");
         let mut database = Database::open(&database_path).unwrap();
 
-        let installation = database.add_installation("  Retail  ", &addons).unwrap();
+        let installation = database.add_installation("  Retail  ", &addons, None).unwrap();
         assert_eq!(installation.name, "Retail");
+        assert_eq!(installation.flavor, super::GameFlavor::Retail);
+        database.set_installation_flavor(&installation.id, super::GameFlavor::ClassicMists).unwrap();
         database.scan_installation(&installation.id).unwrap();
         database.rename_installation(&installation.id, "  Raid  ").unwrap();
         drop(database);
@@ -1275,10 +1340,11 @@ mod tests {
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].id, installation.id);
         assert_eq!(stored[0].name, "Raid");
+        assert_eq!(stored[0].flavor, super::GameFlavor::ClassicMists);
         assert_eq!(stored[0].addons_path, installation.addons_path);
         assert_eq!(database.list_addons(&installation.id).unwrap().len(), 1);
 
-        let existing = database.add_installation("Another name", &addons).unwrap();
+        let existing = database.add_installation("Another name", &addons, None).unwrap();
         assert_eq!(existing.id, installation.id);
         assert_eq!(existing.name, "Raid");
     }
@@ -1288,10 +1354,10 @@ mod tests {
         let root = tempdir().unwrap();
         let database = Database::open(&root.path().join("test.sqlite")).unwrap();
         assert!(matches!(
-            database.add_installation(" \t ", root.path()),
+            database.add_installation(" \t ", root.path(), None),
             Err(DatabaseError::InvalidInstallationName)
         ));
-        let installation = database.add_installation("Retail", root.path()).unwrap();
+        let installation = database.add_installation("Retail", root.path(), None).unwrap();
         assert!(matches!(
             database.rename_installation(&installation.id, "  "),
             Err(DatabaseError::InvalidInstallationName)
@@ -1313,7 +1379,7 @@ mod tests {
         fs::write(addon.join("Example.toc"), b"## Title: Example\n").unwrap();
 
         let mut database = Database::open(&root.path().join("test.sqlite")).unwrap();
-        let installation = database.add_installation("Retail", &addons).unwrap();
+        let installation = database.add_installation("Retail", &addons, None).unwrap();
         database.scan_installation(&installation.id).unwrap();
         let addon_record = database.list_addons(&installation.id).unwrap().remove(0);
 
@@ -1337,7 +1403,7 @@ mod tests {
         let database_path = root.path().join("test.sqlite");
         let mut database = Database::open(&database_path).unwrap();
         let installation = database
-            .add_installation("Test", &addons)
+            .add_installation("Test", &addons, None)
             .unwrap();
         database.scan_installation(&installation.id).unwrap();
 
