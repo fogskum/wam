@@ -22,13 +22,16 @@ interface AddonFolder {
     lastCheckedAt: string | null;
     lastError: string | null;
   } | null;
-  githubUpdate?: {
-    projectId: string | null;
-    version: number[] | null;
-    localName?: string;
-    partOf?: string | null;
-    inferred?: boolean;
-  } | null;
+  githubUpdate?: UpdateTarget | null;
+  curseforgeUpdate?: UpdateTarget | null;
+}
+
+interface UpdateTarget {
+  projectId: string | null;
+  version: number[] | null;
+  localName?: string;
+  partOf?: string | null;
+  inferred?: boolean;
 }
 
 function providerLabel(id: string) {
@@ -80,21 +83,32 @@ interface RemoteRelease {
   available: boolean;
   tagName?: string;
   githubVersion?: number[];
+  curseforgeVersion?: number[];
   updateAssets?: { id: string; name: string }[];
 }
 
-function githubUpdateCandidates(addons: AddonFolder[], projectId: string): AddonFolder[] {
-  const repository = projectId.split('/')[1];
-  if (!repository) return [];
-  const candidates = addons.filter((addon) => addon.status !== 'missing' && addon.githubUpdate);
-  let matched = candidates.filter((addon) => addon.githubUpdate?.projectId === projectId);
-  if (matched.length === 0) {
-    matched = candidates.filter((addon) => addon.githubUpdate?.projectId === null
-      && !addon.githubUpdate.partOf && addon.githubUpdate.localName === repository);
+function updateTarget(addon: AddonFolder, provider: string) {
+  if (provider === 'github') return addon.githubUpdate;
+  if (provider === 'curseforge') return addon.curseforgeUpdate;
+  return undefined;
+}
+
+function updateCandidates(addons: AddonFolder[], provider: string, projectId: string): AddonFolder[] {
+  const candidates = addons.filter((addon) => addon.status !== 'missing' && updateTarget(addon, provider));
+  let matched = candidates.filter((addon) => updateTarget(addon, provider)?.projectId === projectId);
+  if (provider === 'github' && matched.length === 0) {
+    const repository = projectId.split('/')[1];
+    if (!repository) return [];
+    matched = candidates.filter((addon) => {
+      const target = updateTarget(addon, provider);
+      return target?.projectId === null && !target.partOf && target.localName === repository;
+    });
   }
-  const roots = new Set(matched.map((addon) => addon.githubUpdate?.localName ?? addon.relativePath.toLowerCase()));
-  const companions = candidates.filter((addon) => addon.githubUpdate?.projectId === null
-    && addon.githubUpdate.partOf && roots.has(addon.githubUpdate.partOf));
+  const roots = new Set(matched.map((addon) => updateTarget(addon, provider)?.localName ?? addon.relativePath.toLowerCase()));
+  const companions = candidates.filter((addon) => {
+    const target = updateTarget(addon, provider);
+    return target?.projectId === null && target.partOf && roots.has(target.partOf);
+  });
   return [...matched, ...companions];
 }
 
@@ -150,7 +164,7 @@ export default function App() {
   const [releaseError, setReleaseError] = useState<string | null>(null);
   const [updating, setUpdating] = useState(false);
   const updateInProgress = useRef(false);
-  const [updateResult, setUpdateResult] = useState<{ installationId: string; projectId: string; message: string; failed: boolean } | null>(null);
+  const [updateResult, setUpdateResult] = useState<{ installationId: string; provider: string; projectId: string; message: string; failed: boolean } | null>(null);
   const [providers, setProviders] = useState<AddonProvider[]>([]);
   const [providerState, setProviderState] = useState<'loading' | 'loaded' | 'error'>('loading');
   const [providerError, setProviderError] = useState<string | null>(null);
@@ -173,19 +187,21 @@ export default function App() {
   const inventoryRequest = useRef(0);
   const providerListRef = useRef<HTMLOListElement>(null);
   const providerFocus = useRef<{ id: string; direction: -1 | 1 } | null>(null);
-  const githubTargets = selectedRemoteAddon?.provider.toLowerCase() === 'github'
-    ? githubUpdateCandidates(addons, selectedRemoteAddon.id.toLowerCase())
-    : [];
-  const inferredMatch = githubTargets.some((addon) => addon.githubUpdate?.inferred);
-  const installedVersions = githubTargets.flatMap((addon) => addon.modules.map((module) => module.version).filter(Boolean));
-  const visibleUpdateResult = updateResult?.installationId === selectedId && updateResult.projectId === selectedRemoteAddon?.id
+  const selectedProvider = selectedRemoteAddon?.provider.toLowerCase() ?? '';
+  const updateTargets = selectedRemoteAddon ? updateCandidates(addons, selectedProvider, selectedRemoteAddon.id.toLowerCase()) : [];
+  const inferredMatch = updateTargets.some((addon) => updateTarget(addon, selectedProvider)?.inferred);
+  const installedVersions = updateTargets.flatMap((addon) => addon.modules.map((module) => module.version).filter(Boolean));
+  const visibleUpdateResult = updateResult?.installationId === selectedId && updateResult.provider === selectedProvider && updateResult.projectId === selectedRemoteAddon?.id
     ? updateResult : null;
 
   function releaseComparison(release: RemoteRelease) {
-    const remote = release.githubVersion;
-    if (!selectedId || !remote || githubTargets.length === 0) return null;
-    const versions = githubTargets.flatMap((addon) => addon.githubUpdate?.version ? [addon.githubUpdate.version] : []);
-    if (versions.length !== githubTargets.length) return null;
+    const remote = selectedProvider === 'github' ? release.githubVersion : release.curseforgeVersion;
+    if (!selectedId || !remote || updateTargets.length === 0) return null;
+    const versions = updateTargets.flatMap((addon) => {
+      const version = updateTarget(addon, selectedProvider)?.version;
+      return version ? [version] : [];
+    });
+    if (versions.length !== updateTargets.length) return null;
     const comparisons = versions.map((version) => compareVersions(version, remote));
     if (comparisons.some((comparison) => comparison > 0)) return 'older';
     if (comparisons.some((comparison) => comparison < 0)) return 'newer';
@@ -422,22 +438,22 @@ export default function App() {
     }
   }
 
-  async function updateGithubAddon(release: RemoteRelease, assetId: string) {
+  async function updateRemoteAddon(release: RemoteRelease, assetId: string) {
     if (!selectedId || !selectedRemoteAddon || updateInProgress.current || !canUpdateRelease(release)) return;
     const installationId = selectedId;
     const projectId = selectedRemoteAddon.id;
-    if (inferredMatch && !window.confirm(`Update ${githubTargets.map((addon) => addon.relativePath).join(', ')} from GitHub repository ${projectId}?\n\nThe match uses the installed add-on names and companion metadata. Confirm this is the correct project.`)) return;
-    const confirmedFolderIds = inferredMatch ? githubTargets.map((addon) => addon.id) : undefined;
+    if (inferredMatch && !window.confirm(`Update ${updateTargets.map((addon) => addon.relativePath).join(', ')} from ${providerLabel(selectedProvider)} project ${projectId}?\n\nConfirm that these installed add-ons belong to this project.`)) return;
+    const confirmedFolderIds = inferredMatch ? updateTargets.map((addon) => addon.id) : undefined;
     updateInProgress.current = true;
     setUpdating(true);
     setUpdateResult(null);
     try {
-      await invoke('update_github_addon', { installationId, addonId: projectId, releaseId: release.id, assetId, ...(confirmedFolderIds ? { confirmedFolderIds } : {}) });
+      await invoke(selectedProvider === 'github' ? 'update_github_addon' : 'update_curseforge_addon', { installationId, addonId: projectId, releaseId: release.id, assetId, ...(confirmedFolderIds ? { confirmedFolderIds } : {}) });
       await refreshAfterMutation(installationId);
-      setUpdateResult({ installationId, projectId, message: `Updated to ${release.tagName ?? release.displayName}. Backup retained.`, failed: false });
+      setUpdateResult({ installationId, provider: selectedProvider, projectId, message: `Updated to ${release.tagName ?? release.displayName}. Backup retained.`, failed: false });
     } catch (cause) {
       await refreshInventory(installationId);
-      setUpdateResult({ installationId, projectId, message: String(cause), failed: true });
+      setUpdateResult({ installationId, provider: selectedProvider, projectId, message: String(cause), failed: true });
     } finally {
       updateInProgress.current = false;
       setUpdating(false);
@@ -733,7 +749,7 @@ export default function App() {
             <header className="discover-heading">
               <div>
                 <h1 id="discover-title">Discover add-ons</h1>
-                <p>Search providers in priority order and view releases. GitHub prioritizes WoW topics and Lua, then checks top results for .toc files and ZIP releases. Matches are not verified for compatibility. GitHub updates are available for matched installed add-ons. New add-ons require a local ZIP.</p>
+                <p>Search providers in priority order and view releases. GitHub prioritizes WoW topics and Lua, then checks top results for .toc files and ZIP releases. Matches are not verified for compatibility. GitHub and CurseForge updates are available for matched installed add-ons. New add-ons require a local ZIP.</p>
               </div>
               <span className="provider-badge">GitHub · CurseForge</span>
             </header>
@@ -815,14 +831,14 @@ export default function App() {
               <section className="release-panel" aria-labelledby="release-title">
                 <h2 id="release-title">Releases for {selectedRemoteAddon.name}</h2>
                 <p className="compatibility-note">Reported game versions are provider metadata only; compatibility with the selected game flavour is not verified.</p>
-                {githubTargets.length > 0 && (
+                {updateTargets.length > 0 && (
                   <p className="installed-version">
                     Installed version{new Set(installedVersions).size > 1 ? 's' : ''}: {Array.from(new Set(installedVersions)).join(', ') || 'Unknown'}
-                    {githubTargets.some((addon) => !addon.githubUpdate?.version) && ' · At least one local version cannot be compared.'}
+                    {updateTargets.some((addon) => !updateTarget(addon, selectedProvider)?.version) && ' · At least one local version cannot be compared.'}
                   </p>
                 )}
                 {inferredMatch && (
-                  <p className="compatibility-note">Possible local match: {githubTargets.map((addon) => addon.relativePath).join(', ')}. Confirm the GitHub project when updating.</p>
+                  <p className="compatibility-note">Possible local match: {updateTargets.map((addon) => addon.relativePath).join(', ')}. Confirm the {providerLabel(selectedProvider)} project when updating.</p>
                 )}
                 {visibleUpdateResult && (
                   <p role={visibleUpdateResult.failed ? 'alert' : 'status'} className={visibleUpdateResult.failed ? 'discover-error' : 'discover-status'}>
@@ -854,7 +870,7 @@ export default function App() {
                             {!canUpdateRelease(release) && <span className="release-version-status">No downloadable update ZIP available</span>}
                             {canUpdateRelease(release) && release.updateAssets?.map((asset) => (
                               <button key={asset.id} className="primary-button" type="button" disabled={updating}
-                                onClick={() => updateGithubAddon(release, asset.id)}>
+                                onClick={() => updateRemoteAddon(release, asset.id)}>
                                 {release.updateAssets?.length === 1 ? `Update to ${release.tagName ?? release.displayName}` : `Update using ${asset.name}`}
                               </button>
                             ))}

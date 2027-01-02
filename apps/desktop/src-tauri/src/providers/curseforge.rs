@@ -1,4 +1,5 @@
-use std::io::Read;
+use std::io::{self, Read};
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -7,13 +8,14 @@ use reqwest::header::{HeaderValue, ACCEPT};
 use serde::Deserialize;
 
 use super::credentials::{required_key, CredentialStore};
-use super::{Provider, ProviderError, RemoteAddon, RemoteRelease};
+use super::{Provider, ProviderError, RemoteAddon, RemoteRelease, UpdateAsset, numeric_version};
 
 const API_BASE: &str = "https://api.curseforge.com";
 const WOW_GAME_ID: u32 = 1;
 const MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 const PAGE_SIZE: &str = "50";
 const MAX_RELEASES: u32 = 500;
+const MAX_DOWNLOAD_BYTES: u64 = 250 * 1024 * 1024;
 
 trait Transport: Send + Sync {
     fn get(&self, path: &str, query: &[(&str, &str)], key: &str) -> Result<Vec<u8>, ProviderError>;
@@ -212,6 +214,7 @@ struct File {
     release_type: u32,
     game_versions: Vec<String>,
     download_url: Option<String>,
+    file_length: Option<u64>,
 }
 
 fn https_url(value: &str) -> bool {
@@ -221,6 +224,90 @@ fn https_url(value: &str) -> bool {
             && url.username().is_empty()
             && url.password().is_none()
     })
+}
+
+fn download_url_allowed(url: &reqwest::Url) -> bool {
+    https_url(url.as_str()) && url.port().is_none()
+        && url.host_str().is_some_and(|host| host.ends_with(".forgecdn.net"))
+}
+
+fn release_version(name: &str, filename: &str) -> Option<Vec<u32>> {
+    fn version_from_label(label: &str) -> Option<Vec<u32>> {
+        let label = label.trim().to_ascii_lowercase();
+        let label = label.strip_suffix(".zip").unwrap_or(&label);
+        numeric_version(label).or_else(|| {
+            let (_, version) = label.rsplit_once([' ', '-', '_'])?;
+            // Require a dotted version when extracting it from a longer label.
+            if !version.contains('.') { return None; }
+            numeric_version(version)
+        })
+    }
+    match (version_from_label(name), version_from_label(filename)) {
+        (Some(display), Some(file)) if display != file => None,
+        (Some(version), _) | (_, Some(version)) => Some(version),
+        _ => None,
+    }
+}
+
+impl File {
+    fn into_remote(self, distribution_allowed: bool) -> RemoteRelease {
+        let release_type = match self.release_type {
+            1 => "release",
+            2 => "beta",
+            3 => "alpha",
+            _ => "unknown",
+        };
+        let available = distribution_allowed
+            && self.is_available == Some(true)
+            && matches!(self.file_status, Some(4 | 10))
+            && self.is_early_access_content != Some(true)
+            && release_type != "unknown"
+            && self.download_url.as_deref().is_some_and(https_url);
+        let curseforge_version = if self.release_type == 1 && matches!(self.file_status, Some(4 | 10))
+            && self.is_early_access_content != Some(true) {
+            release_version(&self.display_name, &self.file_name)
+        } else { None };
+        let update_assets = if available && curseforge_version.is_some()
+            && self.file_name.to_ascii_lowercase().ends_with(".zip")
+            && self.file_length.is_some_and(|length| length > 0 && length <= MAX_DOWNLOAD_BYTES)
+            && self.download_url.as_deref().and_then(|url| reqwest::Url::parse(url).ok()).as_ref().is_some_and(download_url_allowed) {
+            vec![UpdateAsset { id: self.id.to_string(), name: self.file_name.clone() }]
+        } else { Vec::new() };
+        RemoteRelease {
+            id: self.id.to_string(), display_name: self.display_name, file_name: self.file_name,
+            release_type: release_type.into(), game_versions: self.game_versions, available,
+            tag_name: None, github_version: None, curseforge_version, update_assets,
+        }
+    }
+}
+
+fn download_zip(url: &str, size: u64, destination: &Path) -> Result<(), ProviderError> {
+    let client = Client::builder()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(180))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() < 5 && download_url_allowed(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error("unexpected download redirect")
+            }
+        }))
+        .build().map_err(|_| ProviderError::DownloadFailed)?;
+    let response = client.get(url).send().map_err(|_| ProviderError::DownloadFailed)?;
+    if !response.status().is_success() {
+        return Err(ProviderError::HttpStatus(response.status().as_u16()));
+    }
+    if response.content_length().is_some_and(|length| length != size) {
+        return Err(ProviderError::DownloadFailed);
+    }
+    let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(destination)
+        .map_err(|_| ProviderError::DownloadFailed)?;
+    let bytes = io::copy(&mut response.take(size + 1), &mut output)
+        .map_err(|_| ProviderError::DownloadFailed)?;
+    if bytes != size { return Err(ProviderError::DownloadFailed); }
+    output.sync_all().map_err(|_| ProviderError::DownloadFailed)?;
+    Ok(())
 }
 
 pub(super) fn valid_id(id: &str) -> Result<u32, ProviderError> {
@@ -276,7 +363,7 @@ impl Provider for CurseForge {
                     release_type: "release".into(),
                     game_versions: file.game_versions,
                     available: false,
-                    tag_name: None, github_version: None, update_assets: vec![],
+                    tag_name: None, github_version: None, curseforge_version: None, update_assets: vec![],
                 }));
             }
             if complete { return Ok(None); }
@@ -315,6 +402,30 @@ impl Provider for CurseForge {
                 })
             })
             .collect()
+    }
+
+    fn download_update(&self, addon_id: &str, release_id: &str, asset_id: &str, destination: &Path) -> Result<RemoteRelease, ProviderError> {
+        let id = valid_id(addon_id)?;
+        let file_id = valid_id(release_id)?;
+        if valid_id(asset_id)? != file_id { return Err(ProviderError::InvalidUpdate); }
+        let key = required_key(self.credentials.as_ref())?;
+        let project: Envelope<Mod> = self.request(&format!("/v1/mods/{id}"), &[], &key)?;
+        if project.data.id != id || project.data.game_id != WOW_GAME_ID {
+            return Err(ProviderError::InvalidResponse);
+        }
+        let distribution_allowed = project.data.allow_mod_distribution == Some(true)
+            && project.data.is_available == Some(true);
+        let file: Envelope<File> = self.request(&format!("/v1/mods/{id}/files/{file_id}"), &[], &key)?;
+        let file = file.data;
+        if file.id != file_id || file.mod_id != id || file.game_id != WOW_GAME_ID {
+            return Err(ProviderError::InvalidResponse);
+        }
+        let url = file.download_url.clone();
+        let size = file.file_length;
+        let release = file.into_remote(distribution_allowed);
+        if release.update_assets.is_empty() { return Err(ProviderError::InvalidUpdate); }
+        download_zip(&url.ok_or(ProviderError::InvalidUpdate)?, size.ok_or(ProviderError::InvalidUpdate)?, destination)?;
+        Ok(release)
     }
 
     fn releases(&self, addon_id: &str) -> Result<Vec<RemoteRelease>, ProviderError> {
@@ -356,27 +467,7 @@ impl Provider for CurseForge {
                 if item.id == 0 || item.mod_id != id || item.game_id != WOW_GAME_ID {
                     return Err(ProviderError::InvalidResponse);
                 }
-                let release_type = match item.release_type {
-                    1 => "release",
-                    2 => "beta",
-                    3 => "alpha",
-                    _ => "unknown",
-                };
-                let available = distribution_allowed
-                    && item.is_available == Some(true)
-                    && matches!(item.file_status, Some(4 | 10))
-                    && item.is_early_access_content != Some(true)
-                    && release_type != "unknown"
-                    && item.download_url.as_deref().is_some_and(https_url);
-                Ok(RemoteRelease {
-                    id: item.id.to_string(),
-                    display_name: item.display_name,
-                    file_name: item.file_name,
-                    release_type: release_type.into(),
-                    game_versions: item.game_versions,
-                    available,
-                    tag_name: None, github_version: None, update_assets: vec![],
-                })
+                Ok(item.into_remote(distribution_allowed))
             })
             .collect()
     }
@@ -433,6 +524,46 @@ mod tests {
     }
     const PROJECT: &str = r#"{"data":{"id":12,"gameId":1,"name":"Example","summary":"Summary","links":{"websiteUrl":"https://example.com/"},"allowModDistribution":true,"isAvailable":true}}"#;
     const FILES: &str = r#"{"data":[{"id":34,"gameId":1,"modId":12,"isAvailable":true,"fileStatus":4,"displayName":"Version","fileName":"addon.zip","releaseType":1,"gameVersions":["11.0"],"downloadUrl":"https://example.com/a.zip"},{"id":35,"gameId":1,"modId":12,"isAvailable":true,"fileStatus":4,"displayName":"Restricted","fileName":"restricted.zip","releaseType":2,"gameVersions":[],"downloadUrl":null}],"pagination":{"index":0,"pageSize":50,"resultCount":2,"totalCount":2}}"#;
+
+    #[test]
+    fn stable_comparable_curseforge_files_offer_updates_only_when_downloadable() {
+        let version = numeric_version("1.10").unwrap();
+        assert_eq!(release_version("Example v1.10", "Example-1.10.zip"), Some(version.clone()));
+        assert_eq!(release_version("Example v1.10", "Example-1.9.zip"), None);
+        let files = FILES.replace(r#""displayName":"Version""#, r#""displayName":"Example v1.10""#)
+            .replace("addon.zip", "Example-1.10.zip")
+            .replace("https://example.com/a.zip", "https://edge.forgecdn.net/files/1/2/Example-1.10.zip")
+            .replace(r#""fileStatus":4"#, r#""fileStatus":4,"fileLength":100"#);
+        let (p, _) = provider(vec![json(PROJECT), json(&files)]);
+        let releases = p.releases("12").unwrap();
+        assert_eq!(releases[0].curseforge_version.as_ref(), Some(&version));
+        assert_eq!(releases[0].update_assets[0].id, "34");
+        assert!(releases[1].curseforge_version.is_none());
+        assert!(releases[1].update_assets.is_empty());
+        let restricted = PROJECT.replace(r#""allowModDistribution":true"#, r#""allowModDistribution":false"#);
+        let (p, _) = provider(vec![json(&restricted), json(&files)]);
+        assert!(p.releases("12").unwrap()[0].update_assets.is_empty());
+        assert!(!download_url_allowed(&reqwest::Url::parse("https://forgecdn.net.evil.example/a.zip").unwrap()));
+    }
+
+    #[test]
+    fn curseforge_update_rechecks_project_and_file_before_downloading() {
+        let file = r#"{"data":{"id":34,"gameId":1,"modId":12,"isAvailable":true,"fileStatus":4,"displayName":"Example 1.10","fileName":"Example-1.10.zip","fileLength":100,"releaseType":1,"gameVersions":[],"downloadUrl":"https://edge.forgecdn.net/files/1/2/Example-1.10.zip"}}"#;
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("update.zip");
+        let (p, calls) = provider(vec![]);
+        assert!(matches!(p.download_update("12", "34", "35", &destination), Err(ProviderError::InvalidUpdate)));
+        assert!(calls.lock().unwrap().is_empty());
+
+        let (p, _) = provider(vec![json(PROJECT), json(&file.replace(r#""modId":12"#, r#""modId":13"#))]);
+        assert!(matches!(p.download_update("12", "34", "34", &destination), Err(ProviderError::InvalidResponse)));
+
+        let restricted = PROJECT.replace(r#""allowModDistribution":true"#, r#""allowModDistribution":false"#);
+        let (p, calls) = provider(vec![json(&restricted), json(file)]);
+        assert!(matches!(p.download_update("12", "34", "34", &destination), Err(ProviderError::InvalidUpdate)));
+        assert!(calls.lock().unwrap()[1].starts_with("/v1/mods/12/files/34?"));
+        assert!(!destination.exists());
+    }
 
     #[test]
     fn normalizes_search_and_releases() {

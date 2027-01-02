@@ -35,12 +35,13 @@ pub struct AddonFolder {
     pub modules: Vec<TocModule>,
     pub new_since_previous_scan: bool,
     pub provider_ref: Option<ProviderReference>,
-    pub github_update: Option<GitHubUpdateTarget>,
+    pub github_update: Option<UpdateTarget>,
+    pub curseforge_update: Option<UpdateTarget>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GitHubUpdateTarget {
+pub struct UpdateTarget {
     pub project_id: Option<String>,
     pub version: Option<Vec<u32>>,
     pub local_name: String,

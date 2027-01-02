@@ -49,9 +49,9 @@ pub enum ProviderError {
     ReleaseNotFound,
     #[error("The declared project differs from the saved provider match. Clear the match before rescanning.")]
     ChangedReference,
-    #[error("This GitHub release or ZIP asset is unavailable for updating.")]
+    #[error("This provider release or ZIP asset is unavailable for updating.")]
     InvalidUpdate,
-    #[error("The GitHub ZIP download failed or exceeded its size limit.")]
+    #[error("The ZIP download failed or exceeded its size limit.")]
     DownloadFailed,
 }
 
@@ -78,6 +78,8 @@ pub struct RemoteRelease {
     pub tag_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub github_version: Option<Vec<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub curseforge_version: Option<Vec<u32>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub update_assets: Vec<UpdateAsset>,
 }
@@ -237,8 +239,8 @@ impl Registry {
         checks
     }
 
-    pub fn download_github_update(&self, addon_id: &str, release_id: &str, asset_id: &str, destination: &std::path::Path) -> Result<RemoteRelease, ProviderError> {
-        self.provider("github")?.download_update(addon_id, release_id, asset_id, destination)
+    pub fn download_update(&self, provider: &str, addon_id: &str, release_id: &str, asset_id: &str, destination: &std::path::Path) -> Result<RemoteRelease, ProviderError> {
+        self.provider(provider)?.download_update(addon_id, release_id, asset_id, destination)
     }
 
     pub fn releases(
@@ -254,10 +256,10 @@ impl Registry {
     }
 }
 
-pub fn github_update_target(folder: &AddonFolder) -> Option<crate::domain::GitHubUpdateTarget> {
+pub fn update_target(folder: &AddonFolder, provider: &str) -> Option<crate::domain::UpdateTarget> {
     if matches!(folder.status, FolderStatus::Missing) || folder.modules.is_empty() { return None; }
-    let declared = declared_project(folder, "github").ok()?;
-    let saved = folder.provider_ref.as_ref().filter(|saved| saved.provider == "github");
+    let declared = declared_project(folder, provider).ok()?;
+    let saved = folder.provider_ref.as_ref().filter(|saved| saved.provider == provider);
     if declared.as_ref().zip(saved).is_some_and(|(project, saved)| project != &saved.project_id) { return None; }
     let inferred = declared.is_none();
     let project_id = declared.or_else(|| saved.map(|reference| reference.project_id.clone()));
@@ -281,21 +283,29 @@ pub fn github_update_target(folder: &AddonFolder) -> Option<crate::domain::GitHu
     }
     let version = folder.modules.iter().map(|module| numeric_version(module.version.as_deref()?))
         .collect::<Option<Vec<_>>>().and_then(|versions| versions.into_iter().max());
-    Some(crate::domain::GitHubUpdateTarget { project_id, version, local_name, part_of, inferred })
+    Some(crate::domain::UpdateTarget { project_id, version, local_name, part_of, inferred })
 }
 
-pub fn github_update_candidates<'a>(folders: &'a [AddonFolder], project_id: &str) -> Vec<&'a AddonFolder> {
-    let Some((_, repository)) = project_id.split_once('/') else { return Vec::new(); };
-    let mut matched: Vec<_> = folders.iter().filter(|folder| folder.github_update.as_ref()
+pub fn folder_update_target<'a>(folder: &'a AddonFolder, provider: &str) -> Option<&'a crate::domain::UpdateTarget> {
+    match provider {
+        "github" => folder.github_update.as_ref(),
+        "curseforge" => folder.curseforge_update.as_ref(),
+        _ => None,
+    }
+}
+
+pub fn update_candidates<'a>(folders: &'a [AddonFolder], provider: &str, project_id: &str) -> Vec<&'a AddonFolder> {
+    let mut matched: Vec<_> = folders.iter().filter(|folder| folder_update_target(folder, provider)
         .is_some_and(|target| target.project_id.as_deref() == Some(project_id))).collect();
-    if matched.is_empty() {
-        matched.extend(folders.iter().filter(|folder| folder.github_update.as_ref().is_some_and(|target| {
+    if provider == "github" && matched.is_empty() {
+        let Some((_, repository)) = project_id.split_once('/') else { return Vec::new(); };
+        matched.extend(folders.iter().filter(|folder| folder_update_target(folder, provider).is_some_and(|target| {
             target.project_id.is_none() && target.part_of.is_none() && target.local_name == repository
         })));
     }
-    let roots: BTreeSet<_> = matched.iter().filter_map(|folder| folder.github_update.as_ref())
+    let roots: BTreeSet<_> = matched.iter().filter_map(|folder| folder_update_target(folder, provider))
         .map(|target| target.local_name.as_str()).collect();
-    let companions: Vec<_> = folders.iter().filter(|folder| folder.github_update.as_ref().is_some_and(|target| {
+    let companions: Vec<_> = folders.iter().filter(|folder| folder_update_target(folder, provider).is_some_and(|target| {
         target.project_id.is_none() && target.part_of.as_deref().is_some_and(|parent| roots.contains(parent))
     })).collect();
     matched.extend(companions);
@@ -448,7 +458,7 @@ mod tests {
                 Err(error) => Err(error.clone()),
                 Ok(true) => Ok(Some(RemoteRelease {
                     id: "release-1".into(), display_name: "v2".into(), file_name: "addon.zip".into(),
-                    release_type: "release".into(), game_versions: vec![], available: true, tag_name: None, github_version: None, update_assets: vec![],
+                    release_type: "release".into(), game_versions: vec![], available: true, tag_name: None, github_version: None, curseforge_version: None, update_assets: vec![],
                 })),
             }
         }
@@ -477,7 +487,7 @@ mod tests {
         AddonFolder {
             id: id.into(), relative_path: id.into(), status: FolderStatus::Unmanaged,
             modules: vec![crate::toc::parse_toc(&path).unwrap()],
-            new_since_previous_scan: true, provider_ref: None, github_update: None,
+            new_since_previous_scan: true, provider_ref: None, github_update: None, curseforge_update: None,
         }
     }
 
@@ -615,7 +625,7 @@ mod tests {
                 self.started.send(()).unwrap();
                 self.resume.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5)).unwrap();
                 Ok(Some(RemoteRelease { id: "1".into(), display_name: "v2".into(),
-                    file_name: "".into(), release_type: "release".into(), game_versions: vec![], available: false, tag_name: None, github_version: None, update_assets: vec![] }))
+                    file_name: "".into(), release_type: "release".into(), game_versions: vec![], available: false, tag_name: None, github_version: None, curseforge_version: None, update_assets: vec![] }))
             }
         }
         let root = tempfile::tempdir().unwrap();

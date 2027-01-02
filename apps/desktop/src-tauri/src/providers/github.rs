@@ -299,6 +299,7 @@ impl Release {
             available: archive.is_some(),
             tag_name: Some(self.tag_name),
             github_version,
+            curseforge_version: None,
             update_assets,
         })
     }

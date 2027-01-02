@@ -47,10 +47,10 @@ pub enum DatabaseError {
     StaleProviderCheck,
     #[error("The database schema is newer than this application supports.")]
     UnsupportedSchema,
-    #[error("A newer comparable GitHub release is not available for the installed add-on. Rescan and try again.")]
-    NoGitHubUpdate,
-    #[error("Confirm the inferred relationship between the local add-on and this GitHub project before updating.")]
-    GitHubConfirmationRequired,
+    #[error("A newer comparable provider release is not available for the installed add-on. Rescan and try again.")]
+    NoProviderUpdate,
+    #[error("Confirm the inferred relationship between the local add-on and this provider project before updating.")]
+    UpdateConfirmationRequired,
 }
 
 fn validate_installation_name(name: &str) -> Result<&str, DatabaseError> {
@@ -257,9 +257,11 @@ impl Database {
                 new_since_previous_scan: newly_seen,
                 provider_ref,
                 github_update: None,
+                curseforge_update: None,
             };
-            folder.github_update = crate::providers::github_update_target(&folder);
-            if let Some(target) = &mut folder.github_update {
+            folder.github_update = crate::providers::update_target(&folder, "github");
+            folder.curseforge_update = crate::providers::update_target(&folder, "curseforge");
+            for target in [&mut folder.github_update, &mut folder.curseforge_update].into_iter().flatten() {
                 if let Some(base) = folder.relative_path.strip_suffix(".wam-disabled") {
                     if managed.iter().any(|package| !package.enabled && package.folders.iter().any(|name| name == base)) {
                         target.local_name = base.to_ascii_lowercase();
@@ -538,8 +540,9 @@ impl Database {
         rows.collect::<Result<Vec<_>, _>>().map_err(DatabaseError::from)
     }
 
-    pub fn update_github_zip(
+    pub fn update_provider_zip(
         &mut self,
+        provider: &str,
         installation_id: &str,
         project_id: &str,
         release_version: &[u32],
@@ -559,16 +562,16 @@ impl Database {
         let mut owners = BTreeMap::new();
         let mut has_update = false;
         let local_folders = self.list_addons(installation_id)?;
-        let candidates = crate::providers::github_update_candidates(&local_folders, project_id);
-        if candidates.iter().any(|folder| folder.github_update.as_ref().is_some_and(|target| target.inferred)) {
+        let candidates = crate::providers::update_candidates(&local_folders, provider, project_id);
+        if candidates.iter().any(|folder| crate::providers::folder_update_target(folder, provider).is_some_and(|target| target.inferred)) {
             let expected: BTreeSet<_> = candidates.iter().map(|folder| folder.id.as_str()).collect();
             let confirmed: BTreeSet<_> = confirmed_folder_ids.unwrap_or_default().iter().map(String::as_str).collect();
-            if expected != confirmed { return Err(DatabaseError::GitHubConfirmationRequired); }
+            if expected != confirmed { return Err(DatabaseError::UpdateConfirmationRequired); }
         }
         for folder in candidates {
-            let target = folder.github_update.as_ref().ok_or(DatabaseError::NoGitHubUpdate)?;
-            let version = target.version.as_ref().ok_or(DatabaseError::NoGitHubUpdate)?;
-            if version.as_slice() > release_version { return Err(DatabaseError::NoGitHubUpdate); }
+            let target = crate::providers::folder_update_target(folder, provider).ok_or(DatabaseError::NoProviderUpdate)?;
+            let version = target.version.as_ref().ok_or(DatabaseError::NoProviderUpdate)?;
+            if version.as_slice() > release_version { return Err(DatabaseError::NoProviderUpdate); }
             has_update |= version.as_slice() < release_version;
             let destination = folder.relative_path.clone();
             let mut source = destination.clone();
@@ -587,16 +590,17 @@ impl Database {
                 return Err(DatabaseError::Package(PackageError::UpdateFolderMismatch));
             }
         }
-        if folders.is_empty() || !has_update { return Err(DatabaseError::NoGitHubUpdate); }
+        if folders.is_empty() || !has_update { return Err(DatabaseError::NoProviderUpdate); }
+        let provider_name = PROVIDERS.iter().find(|(id, _)| *id == provider).map(|(_, name)| *name).ok_or(DatabaseError::NoProviderUpdate)?;
         let backup_path = backup_root.join("backups").join(new_id());
         let operation_id = self.start_operation(
-            installation_id, None, "Update", &format!("Updating GitHub project {project_id}"),
+            installation_id, None, "Update", &format!("Updating {provider_name} project {project_id}"),
             Some(&backup_path.to_string_lossy()),
         )?;
         self.provider_revision += 1;
         match crate::package_manager::update_from_zip(archive_path, &addons_path, &backup_path, &folders, &owners, release_version) {
             Ok(()) => {
-                self.finish_operation(&operation_id, "Completed", &format!("Updated GitHub project {project_id}; backup retained"))?;
+                self.finish_operation(&operation_id, "Completed", &format!("Updated {provider_name} project {project_id}; backup retained"))?;
                 self.scan_installation(installation_id)?;
                 Ok(())
             }
@@ -967,14 +971,23 @@ mod tests {
 
     #[test]
     fn github_update_replaces_only_matching_folders_and_can_roll_back() {
+        update_replaces_only_matching_folders_and_can_roll_back("github", "owner/example", "X-GitHub");
+    }
+
+    #[test]
+    fn curseforge_update_replaces_only_matching_folders_and_can_roll_back() {
+        update_replaces_only_matching_folders_and_can_roll_back("curseforge", "42", "X-Curse-Project-ID");
+    }
+
+    fn update_replaces_only_matching_folders_and_can_roll_back(provider: &str, project: &str, header: &str) {
         use std::io::Write;
         let root = tempdir().unwrap();
         let addons = root.path().join("AddOns");
         let addon = addons.join("Example");
         fs::create_dir_all(&addon).unwrap();
         fs::create_dir_all(addons.join("Unrelated")).unwrap();
-        let original = "## X-GitHub: Owner/Example\n## Version: 1.9\n";
-        fs::write(addon.join("Example.toc"), original).unwrap();
+        let original = format!("## {header}: {project}\n## Version: 1.9\n");
+        fs::write(addon.join("Example.toc"), &original).unwrap();
         fs::write(addon.join("obsolete.lua"), "old").unwrap();
         fs::write(addons.join("Unrelated/Unrelated.toc"), "## Version: 9.0").unwrap();
         let mut database = Database::open(&root.path().join("db.sqlite")).unwrap();
@@ -986,7 +999,7 @@ mod tests {
             let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
             zip.add_directory("Example/", zip::write::SimpleFileOptions::default()).unwrap();
             zip.start_file("Example/Example.toc", zip::write::SimpleFileOptions::default()).unwrap();
-            write!(zip, "## X-GitHub: owner/example\n## Version: {tag}\n").unwrap();
+            write!(zip, "## {header}: {project}\n## Version: {tag}\n").unwrap();
             zip.start_file("Example/new.lua", zip::write::SimpleFileOptions::default()).unwrap();
             zip.write_all(b"new").unwrap();
             if extra {
@@ -996,21 +1009,21 @@ mod tests {
             zip.finish().unwrap();
         };
         write_zip(true, "1.10");
-        assert!(database.update_github_zip(&installation.id, "owner/example", &version, &archive, root.path(), None).is_err());
+        assert!(database.update_provider_zip(provider, &installation.id, project, &version, &archive, root.path(), None).is_err());
         assert_eq!(fs::read_to_string(addon.join("Example.toc")).unwrap(), original);
         write_zip(false, "1.9");
-        assert!(database.update_github_zip(&installation.id, "owner/example", &version, &archive, root.path(), None).is_err());
+        assert!(database.update_provider_zip(provider, &installation.id, project, &version, &archive, root.path(), None).is_err());
         assert!(addon.join("obsolete.lua").exists());
         write_zip(false, "1.10");
-        database.update_github_zip(&installation.id, "owner/example", &version, &archive, root.path(), None).unwrap();
+        database.update_provider_zip(provider, &installation.id, project, &version, &archive, root.path(), None).unwrap();
         assert!(!addon.join("obsolete.lua").exists());
         assert!(addon.join("new.lua").exists());
         let folders = database.list_addons(&installation.id).unwrap();
-        assert_eq!(folders[0].github_update.as_ref().unwrap().version.as_ref(), Some(&version));
+        assert_eq!(crate::providers::folder_update_target(&folders[0], provider).unwrap().version.as_ref(), Some(&version));
         assert!(matches!(folders[0].status, crate::domain::FolderStatus::Unmanaged));
         assert!(database.list_managed_packages(&installation.id).unwrap().is_empty());
         assert_eq!(fs::read_to_string(addons.join("Unrelated/Unrelated.toc")).unwrap(), "## Version: 9.0");
-        assert!(database.update_github_zip(&installation.id, "owner/example", &version, &archive, root.path(), None).is_err());
+        assert!(database.update_provider_zip(provider, &installation.id, project, &version, &archive, root.path(), None).is_err());
         let operation = database.list_operations(&installation.id).unwrap().into_iter()
             .find(|operation| operation.operation_type == "Update" && operation.status == "Completed").unwrap();
         database.rollback_operation(&operation.id, root.path()).unwrap();
@@ -1038,7 +1051,7 @@ mod tests {
         let installation = database.add_installation("Forever", &addons).unwrap();
         database.scan_installation(&installation.id).unwrap();
         let folders = database.list_addons(&installation.id).unwrap();
-        let matches = crate::providers::github_update_candidates(&folders, "simonjacknine/skycoat");
+        let matches = crate::providers::update_candidates(&folders, "github", "simonjacknine/skycoat");
         assert_eq!(matches.iter().map(|folder| folder.relative_path.as_str()).collect::<Vec<_>>(), names);
         assert!(matches.iter().all(|folder| folder.github_update.as_ref().unwrap().inferred));
         let ids: Vec<_> = matches.iter().map(|folder| folder.id.clone()).collect();
@@ -1051,9 +1064,9 @@ mod tests {
         }
         zip.finish().unwrap();
         let version = [1, 0, 5, 0];
-        assert!(matches!(database.update_github_zip(&installation.id, "simonjacknine/skycoat", &version, &archive, root.path(), None), Err(super::DatabaseError::GitHubConfirmationRequired)));
-        assert!(matches!(database.update_github_zip(&installation.id, "simonjacknine/skycoat", &version, &archive, root.path(), Some(&ids[..1])), Err(super::DatabaseError::GitHubConfirmationRequired)));
-        database.update_github_zip(&installation.id, "simonjacknine/skycoat", &version, &archive, root.path(), Some(&ids)).unwrap();
+        assert!(matches!(database.update_provider_zip("github", &installation.id, "simonjacknine/skycoat", &version, &archive, root.path(), None), Err(super::DatabaseError::UpdateConfirmationRequired)));
+        assert!(matches!(database.update_provider_zip("github", &installation.id, "simonjacknine/skycoat", &version, &archive, root.path(), Some(&ids[..1])), Err(super::DatabaseError::UpdateConfirmationRequired)));
+        database.update_provider_zip("github", &installation.id, "simonjacknine/skycoat", &version, &archive, root.path(), Some(&ids)).unwrap();
         for name in names {
             assert!(fs::read_to_string(addons.join(name).join(format!("{name}.toc"))).unwrap().contains("1.0.5"));
         }
@@ -1062,7 +1075,7 @@ mod tests {
         fs::write(addons.join("Skycoat/Skycoat.toc"), "## Version: 1.0.5\n## X-GitHub: different/skycoat").unwrap();
         database.scan_installation(&installation.id).unwrap();
         let folders = database.list_addons(&installation.id).unwrap();
-        assert!(crate::providers::github_update_candidates(&folders, "simonjacknine/skycoat").is_empty());
+        assert!(crate::providers::update_candidates(&folders, "github", "simonjacknine/skycoat").is_empty());
     }
 
     #[test]
@@ -1084,7 +1097,7 @@ mod tests {
         let package = database.install_local_zip(&installation.id, &archive, root.path(), None).unwrap();
         database.set_local_package_enabled(&package.id, false).unwrap();
         write_zip("2.0");
-        database.update_github_zip(&installation.id, "owner/example", &[2, 0, 0, 0], &archive, root.path(), None).unwrap();
+        database.update_provider_zip("github", &installation.id, "owner/example", &[2, 0, 0, 0], &archive, root.path(), None).unwrap();
         assert!(!addons.join("Example").exists());
         assert!(fs::read_to_string(addons.join("Example.wam-disabled/Example.toc")).unwrap().contains("2.0"));
         let packages = database.list_managed_packages(&installation.id).unwrap();

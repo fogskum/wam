@@ -28,7 +28,7 @@ pub enum PackageError {
     PackageNotFound,
     #[error("backup could not be found or is incomplete")]
     InvalidBackup,
-    #[error("The ZIP does not contain exactly the installed add-on folders for this GitHub project.")]
+    #[error("The ZIP does not contain exactly the installed add-on folders for this provider project.")]
     UpdateFolderMismatch,
     #[error("The ZIP TOC versions do not match the selected release tag.")]
     UpdateVersionMismatch,
