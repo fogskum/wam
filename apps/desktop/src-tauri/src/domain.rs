@@ -22,6 +22,8 @@ pub struct TocModule {
     pub optional_dependencies: Vec<String>,
     pub unknown_fields: Vec<String>,
     pub warnings: Vec<String>,
+    #[serde(skip_serializing)]
+    pub provider_hints: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -32,6 +34,17 @@ pub struct AddonFolder {
     pub status: FolderStatus,
     pub modules: Vec<TocModule>,
     pub new_since_previous_scan: bool,
+    pub provider_ref: Option<ProviderReference>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderReference {
+    pub provider: String,
+    pub project_id: String,
+    pub latest_version: Option<String>,
+    pub last_checked_at: Option<String>,
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

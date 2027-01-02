@@ -1,6 +1,6 @@
 # WoW Add-on Manager
 
-Cross-platform desktop add-on manager for World of Warcraft. The initial Linux AppImage supports local add-on management and CurseForge discovery.
+Cross-platform desktop add-on manager for World of Warcraft. The Linux AppImage supports local add-on management, GitHub and CurseForge discovery, and provider release checks.
 
 ## Development
 
@@ -56,7 +56,21 @@ Phase 1 does not include remote providers or package management.
 ## Phase 3 — discovery in progress
 
 - Add a CurseForge API key in Discover; the key is stored in the operating system credential store. On Linux, an accessible D-Bus Secret Service is required.
-- Search uses the first implemented provider with results. CurseForge is currently the only provider; Wago is not yet implemented. Provider errors are reported rather than treated as empty results.
-- View provider-reported release and game-version metadata. Search returns at most 50 results; projects with more than 500 releases cannot currently be listed.
+- Open **Providers** to reorder GitHub and CurseForge. The order is saved in SQLite and is used for discovery and matching unmatched local add-ons. GitHub is first by default and uses the public API without a token; anonymous API rate limits apply.
+- Search uses the first provider with results. GitHub combines public repository results with a Lua search unless a language is specified. It ranks WoW topics, WoW mentions and Lua, then checks up to three leading repositories for .toc files and uploaded ZIP releases. Repositories without any WoW, Lua or .toc signal are omitted. Optional checks may be skipped if GitHub limits requests. Ranking does not guarantee compatibility. Provider errors are reported rather than treated as empty results.
+- View provider-reported release and game-version metadata. Search returns at most 50 results. GitHub lists the newest 50 releases; CurseForge projects with more than 500 releases cannot currently be fully listed.
 
-Remote downloads and installation are not yet implemented. The existing local installer needs a recovery-safe installation boundary before it can safely be used for remote packages. Automatic compatibility checks, updates, and dependency resolution are also not implemented.
+### Local matching and release checks
+
+Rescan saves the local inventory first, then checks provider metadata. Use **Enabled for scans** under **Providers** to exclude a provider from matching and pause checks for its saved matches without affecting Discover. Each unmatched folder tries enabled providers in priority order, stopping at its first verified match. Matching uses explicit top-level TOC headers, not folder or title guesses:
+
+- GitHub: `## X-GitHub: owner/repository` (or an HTTPS GitHub repository URL), or `## X-Repository: https://github.com/owner/repository`.
+- CurseForge: `## X-Curse-Project-ID: 12345`.
+
+Folders without these references remain unmatched. Conflicting or malformed references are reported and do not fall through to a lower-priority provider. A missing project or absence of a published stable release allows fallback; authentication, network and rate-limit errors do not. GitHub repository redirects are not followed.
+
+The matched provider and project ID are saved in SQLite. Later rescans check only that provider, regardless of changes to the priority order. Matches survive restarts and managed enable/disable operations. **Clear provider match** on an add-on allows its next scan to match using the current priority. If its declared project changes, the saved match must be cleared explicitly.
+
+Add-on cards show the latest reported stable release and retain the last successful metadata if a check fails. CurseForge checks page through the newest files until they find a published stable release; reaching the ten-page safety limit is reported as an error, not a missing project. Release names are not compared as version numbers, and game-flavour compatibility is not verified. Local scan results and successful matches remain saved when other provider checks fail. Requests for folders sharing a project are reused within a scan; provider-wide credential, network and rate-limit failures stop further calls to that provider for that scan. Changing add-ons or provider settings during a check discards its pending metadata; rescan to retry.
+
+Remote downloads and installation are not yet implemented. The existing local installer needs a recovery-safe installation boundary before it can safely be used for remote packages. Automatic compatibility checks, update installation, and dependency resolution are also not implemented. Provider matching does not adopt an add-on or grant ownership of its files.

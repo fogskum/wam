@@ -31,7 +31,7 @@ impl HttpTransport {
     }
 }
 
-fn build_client(https_only: bool) -> Result<Client, ProviderError> {
+pub(super) fn build_client(https_only: bool) -> Result<Client, ProviderError> {
     Client::builder()
         .https_only(https_only)
         // Never forward the API key to any redirect target, even on the same origin.
@@ -50,7 +50,7 @@ fn status_error(status: u16) -> ProviderError {
     }
 }
 
-fn bounded_body(reader: impl Read) -> Result<Vec<u8>, ProviderError> {
+pub(super) fn bounded_body(reader: impl Read) -> Result<Vec<u8>, ProviderError> {
     let mut body = Vec::new();
     reader
         .take(MAX_RESPONSE_BYTES + 1)
@@ -223,7 +223,7 @@ fn https_url(value: &str) -> bool {
     })
 }
 
-fn valid_id(id: &str) -> Result<u32, ProviderError> {
+pub(super) fn valid_id(id: &str) -> Result<u32, ProviderError> {
     if id.is_empty() || id.len() > 10 || !id.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(ProviderError::InvalidId);
     }
@@ -237,6 +237,50 @@ fn valid_id(id: &str) -> Result<u32, ProviderError> {
 impl Provider for CurseForge {
     fn id(&self) -> &'static str {
         "curseforge"
+    }
+
+    fn latest(&self, addon_id: &str) -> Result<Option<RemoteRelease>, ProviderError> {
+        let id = valid_id(addon_id)?;
+        let key = required_key(self.credentials.as_ref())?;
+        let project: Envelope<Mod> = match self.request(&format!("/v1/mods/{id}"), &[], &key) {
+            Err(ProviderError::HttpStatus(404)) => return Ok(None),
+            result => result?,
+        };
+        if project.data.id != id || project.data.game_id != WOW_GAME_ID {
+            return Err(ProviderError::InvalidResponse);
+        }
+        let mut index = 0;
+        for _ in 0..10 {
+            let index_text = index.to_string();
+            let response: Page<File> = self.request(
+                &format!("/v1/mods/{id}/files"),
+                &[("pageSize", PAGE_SIZE), ("index", &index_text)],
+                &key,
+            )?;
+            response.validate(index)?;
+            for file in &response.data {
+                if file.id == 0 || file.mod_id != id || file.game_id != WOW_GAME_ID {
+                    return Err(ProviderError::InvalidResponse);
+                }
+            }
+            index += response.pagination.result_count;
+            let complete = index >= response.pagination.total_count;
+            // Files are newest first; unpublished files and pre-releases cannot establish a match.
+            if let Some(file) = response.data.into_iter().find(|file| {
+                file.release_type == 1 && matches!(file.file_status, Some(4 | 10))
+            }) {
+                return Ok(Some(RemoteRelease {
+                    id: file.id.to_string(),
+                    display_name: file.display_name,
+                    file_name: file.file_name,
+                    release_type: "release".into(),
+                    game_versions: file.game_versions,
+                    available: false,
+                }));
+            }
+            if complete { return Ok(None); }
+        }
+        Err(ProviderError::TooManyReleases)
     }
 
     fn search(&self, query: &str) -> Result<Vec<RemoteAddon>, ProviderError> {
@@ -517,6 +561,41 @@ mod tests {
             p.releases("12"),
             Err(ProviderError::TooManyReleases)
         ));
+    }
+
+    #[test]
+    fn scan_checks_only_the_latest_page_even_for_large_projects() {
+        let files = FILES.replace(r#""totalCount":2"#, r#""totalCount":501"#);
+        let (p, calls) = provider(vec![json(PROJECT), json(&files)]);
+        assert_eq!(p.latest("12").unwrap().unwrap().display_name, "Version");
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        let (p, _) = provider(vec![Err(ProviderError::HttpStatus(404))]);
+        assert!(p.latest("12").unwrap().is_none());
+    }
+
+    #[test]
+    fn scan_continues_past_prereleases_but_never_matches_unpublished_files() {
+        let first = FILES.replace(r#""releaseType":1"#, r#""releaseType":2"#)
+            .replace(r#""totalCount":2"#, r#""totalCount":3"#);
+        let second = r#"{"data":[{"id":36,"gameId":1,"modId":12,"fileStatus":10,"displayName":"Stable","fileName":"a.zip","releaseType":1,"gameVersions":[]}],"pagination":{"index":2,"pageSize":50,"resultCount":1,"totalCount":3}}"#;
+        let (p, calls) = provider(vec![json(PROJECT), json(&first), json(second)]);
+        assert_eq!(p.latest("12").unwrap().unwrap().display_name, "Stable");
+        assert_eq!(calls.lock().unwrap().len(), 3);
+        let (p, _) = provider(vec![json(PROJECT), json(&FILES.replace(r#""fileStatus":4"#, r#""fileStatus":6"#))]);
+        assert!(p.latest("12").unwrap().is_none());
+    }
+
+    #[test]
+    fn scan_safety_limit_is_an_error_not_an_absent_project() {
+        let mut responses = vec![json(PROJECT)];
+        for index in 0..10 {
+            responses.push(json(&format!(
+                r#"{{"data":[{{"id":34,"gameId":1,"modId":12,"fileStatus":4,"displayName":"Beta","fileName":"a.zip","releaseType":2,"gameVersions":[]}}],"pagination":{{"index":{index},"pageSize":50,"resultCount":1,"totalCount":501}}}}"#
+            )));
+        }
+        let (p, calls) = provider(responses);
+        assert!(matches!(p.latest("12"), Err(ProviderError::TooManyReleases)));
+        assert_eq!(calls.lock().unwrap().len(), 11);
     }
 
     #[test]

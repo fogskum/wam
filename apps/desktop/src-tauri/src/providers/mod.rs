@@ -1,9 +1,13 @@
 mod credentials;
 mod curseforge;
+mod github;
 
 use serde::Serialize;
 use std::sync::Arc;
 use thiserror::Error;
+use std::collections::{BTreeSet, HashMap};
+
+use crate::domain::{AddonFolder, FolderStatus, ProviderReference};
 
 use credentials::CredentialStore;
 pub use credentials::{has_key, set_key, OsCredentialStore};
@@ -23,23 +27,31 @@ pub enum ProviderError {
     InvalidId,
     #[error("Provider is not implemented.")]
     UnsupportedProvider,
-    #[error("CurseForge authentication failed or access was denied.")]
+    #[error("Provider authentication failed or access was denied.")]
     Authentication,
-    #[error("CurseForge rate limit reached.")]
+    #[error("Provider rate limit reached.")]
     RateLimited,
-    #[error("CurseForge request timed out.")]
+    #[error("Provider request timed out.")]
     Timeout,
-    #[error("CurseForge request failed.")]
+    #[error("Provider request failed.")]
     Network,
-    #[error("CurseForge returned HTTP {0}.")]
+    #[error("Provider returned HTTP {0}.")]
     HttpStatus(u16),
-    #[error("CurseForge response is invalid or too large.")]
+    #[error("Provider response is invalid or too large.")]
     InvalidResponse,
     #[error("CurseForge returned too many releases to list safely.")]
     TooManyReleases,
+    #[error("Conflicting provider project references in add-on metadata.")]
+    AmbiguousReference,
+    #[error("The declared project reference is invalid.")]
+    InvalidReference,
+    #[error("The assigned provider no longer reports a published stable release.")]
+    ReleaseNotFound,
+    #[error("The declared project differs from the saved provider match. Clear the match before rescanning.")]
+    ChangedReference,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteAddon {
     pub provider: String,
@@ -49,7 +61,7 @@ pub struct RemoteAddon {
     pub website_url: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteRelease {
     pub id: String,
@@ -64,6 +76,25 @@ trait Provider: Send + Sync {
     fn id(&self) -> &'static str;
     fn search(&self, query: &str) -> Result<Vec<RemoteAddon>, ProviderError>;
     fn releases(&self, addon_id: &str) -> Result<Vec<RemoteRelease>, ProviderError>;
+    fn latest(&self, addon_id: &str) -> Result<Option<RemoteRelease>, ProviderError> {
+        Ok(self.releases(addon_id)?.into_iter().find(|release| release.release_type == "release"))
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInfo {
+    pub scan_enabled: bool,
+    pub id: String,
+    pub name: String,
+}
+
+pub const PROVIDERS: &[(&str, &str)] = &[("github", "GitHub"), ("curseforge", "CurseForge")];
+
+pub struct FolderCheck {
+    pub folder_id: String,
+    pub reference: Option<ProviderReference>,
+    pub error: Option<String>,
 }
 
 pub struct Registry {
@@ -76,8 +107,7 @@ impl Registry {
         let credentials: Arc<dyn CredentialStore> = Arc::new(OsCredentialStore);
         let transport = HttpTransport::new();
         Self {
-            // Wago must only be added here when a real implementation exists.
-            providers: vec![Box::new(CurseForge::new(
+            providers: vec![Box::new(github::GitHub::new()), Box::new(CurseForge::new(
                 credentials.clone(),
                 Box::new(transport),
             ))],
@@ -85,18 +115,93 @@ impl Registry {
         }
     }
 
-    pub fn search(&self, query: &str) -> Result<Vec<RemoteAddon>, ProviderError> {
+    pub fn search(&self, query: &str, order: &[String]) -> Result<Vec<RemoteAddon>, ProviderError> {
         let query = query.trim();
         if query.is_empty() || query.chars().count() > 200 || query.chars().any(char::is_control) {
             return Err(ProviderError::InvalidQuery);
         }
-        for provider in &self.providers {
+        for id in order {
+            let provider = self.provider(id)?;
             let results = provider.search(query)?;
             if !results.is_empty() {
                 return Ok(results);
             }
         }
         Ok(Vec::new())
+    }
+
+    fn provider(&self, id: &str) -> Result<&dyn Provider, ProviderError> {
+        self.providers.iter().find(|provider| provider.id() == id)
+            .map(|provider| provider.as_ref()).ok_or(ProviderError::UnsupportedProvider)
+    }
+
+    pub fn check_addons(&self, folders: &[AddonFolder], order: &[String]) -> Vec<FolderCheck> {
+        let mut cache: HashMap<(String, String), Result<Option<RemoteRelease>, ProviderError>> = HashMap::new();
+        let mut blocked: HashMap<String, ProviderError> = HashMap::new();
+        let mut checks = Vec::new();
+        for folder in folders.iter().filter(|folder| !matches!(folder.status, FolderStatus::Missing)) {
+            // Pause disabled matches without clearing their cached release or rematching.
+            if folder.provider_ref.as_ref().is_some_and(|saved| !order.contains(&saved.provider)) {
+                continue;
+            }
+            let mut reference = folder.provider_ref.clone();
+            let mut attempted_provider = reference.as_ref().map(|saved| saved.provider.clone());
+            let result = (|| {
+                let candidates = if let Some(saved) = &reference {
+                    if let Some(declared) = declared_project(folder, &saved.provider)? {
+                        if declared != saved.project_id { return Err(ProviderError::ChangedReference); }
+                    }
+                    vec![(saved.provider.clone(), Some(saved.project_id.clone()))]
+                } else {
+                    order.iter().map(|provider| (provider.clone(), None)).collect()
+                };
+                for (provider, saved_project) in candidates {
+                    attempted_provider = Some(provider.clone());
+                    // Resolve hints lazily so lower-priority conflicts cannot invalidate an earlier match.
+                    let project = match saved_project {
+                        Some(project) => project,
+                        None => match declared_project(folder, &provider)? {
+                            Some(project) => project,
+                            None => continue,
+                        },
+                    };
+                    let key = (provider.clone(), project.clone());
+                    let result = if let Some(result) = cache.get(&key) {
+                        result.clone()
+                    } else if let Some(error) = blocked.get(&provider) {
+                        Err(error.clone())
+                    } else {
+                        let result = self.provider(&provider)?.latest(&project);
+                        if let Err(error @ (ProviderError::RateLimited | ProviderError::Authentication
+                            | ProviderError::MissingKey | ProviderError::CredentialStore
+                            | ProviderError::Timeout | ProviderError::Network)) = &result {
+                            blocked.insert(provider.clone(), error.clone());
+                        }
+                        cache.insert(key, result.clone());
+                        result
+                    };
+                    match result? {
+                        Some(release) => {
+                            reference = Some(ProviderReference {
+                                provider, project_id: project, latest_version: Some(release.display_name),
+                                last_checked_at: Some(crate::scanner::now()), last_error: None,
+                            });
+                            return Ok(());
+                        }
+                        None if reference.is_some() => return Err(ProviderError::ReleaseNotFound),
+                        None => {}
+                    }
+                }
+                Ok(())
+            })();
+            let error = result.err().map(|error| match &attempted_provider {
+                Some(provider) => format!("{provider}: {error}"),
+                None => error.to_string(),
+            });
+            if let Some(saved) = &mut reference { saved.last_error = error.clone(); }
+            checks.push(FolderCheck { folder_id: folder.id.clone(), reference, error });
+        }
+        checks
     }
 
     pub fn releases(
@@ -110,6 +215,32 @@ impl Registry {
             .ok_or(ProviderError::UnsupportedProvider)?
             .releases(addon_id)
     }
+}
+
+fn declared_project(folder: &AddonFolder, provider: &str) -> Result<Option<String>, ProviderError> {
+    let mut ids = BTreeSet::new();
+    for module in &folder.modules {
+        for (key, values) in &module.provider_hints {
+            for value in values {
+                let id = match (provider, key.as_str()) {
+                    ("github", "x-github") => github::project_id(value),
+                    ("github", "x-repository") => {
+                        // Other hosts are legitimate references for other providers.
+                        if reqwest::Url::parse(value).is_ok_and(|url| url.host_str() != Some("github.com")) {
+                            continue;
+                        }
+                        if !value.starts_with("https://") { return Err(ProviderError::InvalidReference); }
+                        github::project_id(value)
+                    }
+                    ("curseforge", "x-curse-project-id") => curseforge::valid_id(value).map(|id| id.to_string()),
+                    _ => continue,
+                }.map_err(|_| ProviderError::InvalidReference)?;
+                ids.insert(id);
+            }
+        }
+    }
+    if ids.len() > 1 { return Err(ProviderError::AmbiguousReference); }
+    Ok(ids.into_iter().next())
 }
 
 #[cfg(test)]
@@ -178,19 +309,19 @@ mod tests {
     fn sequential_fallback_only_for_empty_results() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         assert_eq!(
-            registry(Ok(false), calls.clone()).search(" test ").unwrap()[0].provider,
+            registry(Ok(false), calls.clone()).search(" test ", &["first".into(), "second".into()]).unwrap()[0].provider,
             "second"
         );
         assert_eq!(*calls.lock().unwrap(), vec!["first", "second"]);
         calls.lock().unwrap().clear();
         assert_eq!(
-            registry(Ok(true), calls.clone()).search("test").unwrap()[0].provider,
+            registry(Ok(true), calls.clone()).search("test", &["first".into(), "second".into()]).unwrap()[0].provider,
             "first"
         );
         assert_eq!(*calls.lock().unwrap(), vec!["first"]);
         calls.lock().unwrap().clear();
         assert!(matches!(
-            registry(Err(ProviderError::RateLimited), calls.clone()).search("test"),
+            registry(Err(ProviderError::RateLimited), calls.clone()).search("test", &["first".into(), "second".into()]),
             Err(ProviderError::RateLimited)
         ));
         assert_eq!(*calls.lock().unwrap(), vec!["first"]);
@@ -204,7 +335,7 @@ mod tests {
             calls.lock().unwrap().clear();
             let expected = error.to_string();
             let actual = registry(Err(error), calls.clone())
-                .search("test")
+                .search("test", &["first".into(), "second".into()])
                 .unwrap_err();
             assert_eq!(actual.to_string(), expected);
             assert_eq!(*calls.lock().unwrap(), vec!["first"]);
@@ -213,5 +344,219 @@ mod tests {
             registry(Ok(false), calls).releases("wago", "1"),
             Err(ProviderError::UnsupportedProvider)
         ));
+    }
+
+    struct MatchProvider {
+        name: &'static str,
+        calls: Arc<Mutex<Vec<String>>>,
+        results: HashMap<String, Result<bool, ProviderError>>,
+    }
+
+    impl Provider for MatchProvider {
+        fn id(&self) -> &'static str { self.name }
+        fn search(&self, _: &str) -> Result<Vec<RemoteAddon>, ProviderError> { unreachable!() }
+        fn releases(&self, _: &str) -> Result<Vec<RemoteRelease>, ProviderError> { unreachable!() }
+        fn latest(&self, id: &str) -> Result<Option<RemoteRelease>, ProviderError> {
+            self.calls.lock().unwrap().push(format!("{}:{id}", self.name));
+            match self.results.get(id).expect("Unexpected provider lookup") {
+                Ok(false) => Ok(None),
+                Err(error) => Err(error.clone()),
+                Ok(true) => Ok(Some(RemoteRelease {
+                    id: "release-1".into(), display_name: "v2".into(), file_name: "addon.zip".into(),
+                    release_type: "release".into(), game_versions: vec![], available: true,
+                })),
+            }
+        }
+    }
+
+    fn matching_registry(
+        github: &[(&str, Result<bool, ProviderError>)],
+        curseforge: &[(&str, Result<bool, ProviderError>)],
+        calls: Arc<Mutex<Vec<String>>>,
+    ) -> Registry {
+        Registry {
+            providers: vec![
+                Box::new(MatchProvider { name: "github", calls: calls.clone(),
+                    results: github.iter().map(|(id, result)| (id.to_string(), result.clone())).collect() }),
+                Box::new(MatchProvider { name: "curseforge", calls,
+                    results: curseforge.iter().map(|(id, result)| (id.to_string(), result.clone())).collect() }),
+            ],
+            credentials: Arc::new(NoStore),
+        }
+    }
+
+    fn folder(id: &str, headers: &str) -> AddonFolder {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Addon.toc");
+        std::fs::write(&path, headers).unwrap();
+        AddonFolder {
+            id: id.into(), relative_path: id.into(), status: FolderStatus::Unmanaged,
+            modules: vec![crate::toc::parse_toc(&path).unwrap()],
+            new_since_previous_scan: true, provider_ref: None,
+        }
+    }
+
+    #[test]
+    fn each_addon_short_circuits_at_first_match_with_ordered_fallback() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let registry = matching_registry(
+            &[("owner/x", Ok(true)), ("owner/y", Ok(false))],
+            &[("1", Ok(true)), ("2", Ok(true))], calls.clone(),
+        );
+        let folders = [
+            folder("X", "## X-GitHub: Owner/X\n## X-Curse-Project-ID: 1"),
+            folder("Y", "## X-GitHub: Owner/Y\n## X-Curse-Project-ID: 2"),
+        ];
+        let checks = registry.check_addons(&folders, &["github".into(), "curseforge".into()]);
+        assert_eq!(checks[0].reference.as_ref().unwrap().provider, "github");
+        assert_eq!(checks[1].reference.as_ref().unwrap().provider, "curseforge");
+        assert_eq!(*calls.lock().unwrap(), ["github:owner/x", "github:owner/y", "curseforge:2"]);
+        calls.lock().unwrap().clear();
+        let checks = registry.check_addons(&folders, &["curseforge".into(), "github".into()]);
+        assert!(checks.iter().all(|check| check.reference.as_ref().unwrap().provider == "curseforge"));
+        assert_eq!(*calls.lock().unwrap(), ["curseforge:1", "curseforge:2"]);
+    }
+
+    #[test]
+    fn assigned_addon_never_falls_back_and_retains_last_good_release_on_error() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut addon = folder("X", "## X-GitHub: owner/x\n## X-Curse-Project-ID: 1");
+        addon.provider_ref = Some(ProviderReference {
+            provider: "github".into(), project_id: "owner/x".into(), latest_version: Some("v1".into()),
+            last_checked_at: Some("previous".into()), last_error: None,
+        });
+        let registry = matching_registry(&[], &[("1", Ok(true))], calls.clone());
+        assert!(registry.check_addons(&[addon.clone()], &["curseforge".into()]).is_empty());
+        assert!(calls.lock().unwrap().is_empty());
+        for result in [Err(ProviderError::RateLimited), Ok(false)] {
+            calls.lock().unwrap().clear();
+            let registry = matching_registry(&[("owner/x", result)], &[], calls.clone());
+            let checks = registry.check_addons(&[addon.clone()], &["curseforge".into(), "github".into()]);
+            let saved = checks[0].reference.as_ref().unwrap();
+            assert_eq!(saved.provider, "github");
+            assert_eq!(saved.latest_version.as_deref(), Some("v1"));
+            assert_eq!(saved.last_checked_at.as_deref(), Some("previous"));
+            assert!(saved.last_error.is_some());
+            assert_eq!(*calls.lock().unwrap(), ["github:owner/x"]);
+        }
+    }
+
+    #[test]
+    fn matching_skips_missing_evidence_and_rejects_ambiguous_or_malformed_claims() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let registry = matching_registry(&[], &[], calls.clone());
+        let checks = registry.check_addons(&[
+            folder("NoHint", "## Title: owner/x\n## X-Repository: https://gitlab.com/owner/x"),
+            folder("Conflicting", "## X-GitHub: owner/x\n## X-GitHub: owner/y\n## X-Curse-Project-ID: 1"),
+            folder("Invalid", "## X-GitHub: https://not-github.com/owner/x"),
+        ], &["github".into(), "curseforge".into()]);
+        assert!(checks[0].error.is_none() && checks[0].reference.is_none());
+        assert!(checks[1].error.as_ref().unwrap().contains("Conflicting"));
+        assert!(checks[2].error.as_ref().unwrap().contains("invalid"));
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn errors_do_not_fall_through_and_shared_projects_are_looked_up_once() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let registry = matching_registry(&[("owner/x", Ok(true))], &[], calls.clone());
+        let mut addon = folder("X", "## X-GitHub: owner/x");
+        addon.modules.push(addon.modules[0].clone());
+        let second = folder("X_Config", "## X-GitHub: owner/x");
+        let checks = registry.check_addons(&[addon, second], &["github".into(), "curseforge".into()]);
+        assert!(checks.iter().all(|check| check.reference.is_some()));
+        assert_eq!(*calls.lock().unwrap(), ["github:owner/x"]);
+
+        for error in [ProviderError::MissingKey, ProviderError::Timeout, ProviderError::RateLimited,
+            ProviderError::Authentication, ProviderError::Network, ProviderError::HttpStatus(500)] {
+            calls.lock().unwrap().clear();
+            let registry = matching_registry(&[("owner/x", Err(error))], &[], calls.clone());
+            let checks = registry.check_addons(
+                &[folder("X", "## X-GitHub: owner/x\n## X-Curse-Project-ID: 1")],
+                &["github".into(), "curseforge".into()],
+            );
+            assert!(checks[0].error.is_some() && checks[0].reference.is_none());
+            assert_eq!(*calls.lock().unwrap(), ["github:owner/x"]);
+        }
+    }
+
+    #[test]
+    fn changed_declared_reference_requires_explicit_reset_without_network() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let registry = matching_registry(&[], &[], calls.clone());
+        let mut addon = folder("X", "## X-GitHub: new/project");
+        addon.provider_ref = Some(ProviderReference {
+            provider: "github".into(), project_id: "old/project".into(), latest_version: Some("v1".into()),
+            last_checked_at: None, last_error: None,
+        });
+        let checks = registry.check_addons(&[addon], &["github".into(), "curseforge".into()]);
+        assert!(checks[0].error.as_ref().unwrap().contains("Clear the match"));
+        assert_eq!(checks[0].reference.as_ref().unwrap().project_id, "old/project");
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn provider_only_scan_preserves_local_inventory_from_mutation() {
+        let root = tempfile::tempdir().unwrap();
+        let addons = root.path().join("AddOns");
+        std::fs::create_dir_all(addons.join("X")).unwrap();
+        std::fs::write(addons.join("X/X.toc"), "## X-GitHub: owner/x").unwrap();
+        let mut database = crate::database::Database::open(&root.path().join("db.sqlite")).unwrap();
+        let installation = database.add_installation("Test", &addons).unwrap();
+        database.scan_installation(&installation.id).unwrap();
+        let database = Mutex::new(database);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let registry = matching_registry(&[("owner/x", Ok(true))], &[], calls);
+
+        crate::provider_scan::scan(&database, &registry, &installation.id, false).unwrap();
+
+        let folders = database.lock().unwrap().list_addons(&installation.id).unwrap();
+        assert!(folders[0].new_since_previous_scan);
+        assert_eq!(folders[0].provider_ref.as_ref().unwrap().project_id, "owner/x");
+    }
+
+    #[test]
+    fn remote_scan_releases_database_lock_and_rejects_results_after_reset() {
+        use std::sync::mpsc;
+        struct BlockingProvider {
+            started: mpsc::Sender<()>,
+            resume: Mutex<mpsc::Receiver<()>>,
+        }
+        impl Provider for BlockingProvider {
+            fn id(&self) -> &'static str { "github" }
+            fn search(&self, _: &str) -> Result<Vec<RemoteAddon>, ProviderError> { unreachable!() }
+            fn releases(&self, _: &str) -> Result<Vec<RemoteRelease>, ProviderError> { unreachable!() }
+            fn latest(&self, _: &str) -> Result<Option<RemoteRelease>, ProviderError> {
+                self.started.send(()).unwrap();
+                self.resume.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                Ok(Some(RemoteRelease { id: "1".into(), display_name: "v2".into(),
+                    file_name: "".into(), release_type: "release".into(), game_versions: vec![], available: false }))
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let addons = root.path().join("AddOns");
+        std::fs::create_dir_all(addons.join("X")).unwrap();
+        std::fs::write(addons.join("X/X.toc"), "## X-GitHub: owner/x").unwrap();
+        let database = crate::database::Database::open(&root.path().join("db.sqlite")).unwrap();
+        let installation = database.add_installation("Test", &addons).unwrap();
+        let database = Arc::new(Mutex::new(database));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let registry = Registry {
+            providers: vec![Box::new(BlockingProvider { started: started_tx, resume: Mutex::new(resume_rx) })],
+            credentials: Arc::new(NoStore),
+        };
+        let worker_database = database.clone();
+        let id = installation.id.clone();
+        let worker = std::thread::spawn(move || crate::provider_scan::scan(&worker_database, &registry, &id, true));
+        started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        {
+            let mut database = database.try_lock().expect("HTTP must not hold the database lock");
+            let folders = database.list_addons(&installation.id).unwrap();
+            database.clear_addon_provider(&folders[0].id).unwrap();
+        }
+        resume_tx.send(()).unwrap();
+        assert!(worker.join().unwrap().unwrap_err().contains("changed during"));
+        assert!(database.lock().unwrap().list_addons(&installation.id).unwrap()[0].provider_ref.is_none());
     }
 }

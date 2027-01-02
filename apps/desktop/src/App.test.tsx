@@ -76,6 +76,259 @@ describe('add-on layout', () => {
     expect(container.textContent).toContain('Example add-on');
   });
 
+  it('lists providers in saved priority and persists accessible reordering', async () => {
+    let order = [
+      { id: 'github', name: 'GitHub', scanEnabled: true },
+      { id: 'curseforge', name: 'CurseForge', scanEnabled: true },
+    ];
+    invoke.mockImplementation((command: string, args?: { providerIds: string[] }) => {
+      if (command === 'list_providers') return Promise.resolve(order);
+      if (command === 'set_provider_order') {
+        order = args!.providerIds.map((id) => order.find((provider) => provider.id === id)!);
+      }
+      if (command === 'has_curseforge_api_key') return Promise.resolve(false);
+      return Promise.resolve();
+    });
+    await act(async () => { button('Providers').click(); });
+
+    const up = container.querySelector<HTMLButtonElement>('[aria-label="Move GitHub up"]');
+    const down = container.querySelector<HTMLButtonElement>('[aria-label="Move GitHub down"]');
+    expect(button('Providers').getAttribute('aria-current')).toBe('page');
+    expect(up?.disabled).toBe(true);
+    expect(down?.disabled).toBe(false);
+    expect(container.querySelector('.provider-row')?.textContent).toContain('1. GitHub');
+    const toggle = container.querySelector<HTMLInputElement>('[aria-label="Enable GitHub for scans"]')!;
+    expect(toggle.checked).toBe(true);
+    await act(async () => { toggle.click(); });
+    expect(invoke).toHaveBeenCalledWith('set_provider_scan_enabled', { providerId: 'github', enabled: false });
+    expect(toggle.checked).toBe(false);
+    down?.focus();
+    await act(async () => { down?.click(); });
+
+    expect(invoke).toHaveBeenCalledWith('set_provider_order', { providerIds: ['curseforge', 'github'] });
+    expect(container.querySelector('.provider-row')?.textContent).toContain('1. CurseForge');
+    expect(container.querySelector('.provider-announcement')?.textContent).toBe('GitHub moved to priority 2.');
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Move GitHub up');
+    await act(async () => { button('My Add-ons').click(); });
+    await act(async () => { button('Providers').click(); });
+    expect(container.querySelector('.provider-row')?.textContent).toContain('1. CurseForge');
+  });
+
+  it('disables reordering while saving and keeps the saved order on failure', async () => {
+    let rejectSave: ((reason: string) => void) | undefined;
+    invoke.mockImplementation((command: string) => {
+      if (command === 'list_providers') return Promise.resolve([
+        { id: 'github', name: 'GitHub' }, { id: 'curseforge', name: 'CurseForge' },
+      ]);
+      if (command === 'set_provider_order') return new Promise((_, reject) => { rejectSave = reject; });
+      if (command === 'has_curseforge_api_key') return Promise.resolve(false);
+      return Promise.resolve();
+    });
+    await act(async () => { button('Providers').click(); });
+    await act(async () => { container.querySelector<HTMLButtonElement>('[aria-label="Move GitHub down"]')?.click(); });
+    expect(container.querySelector('[aria-label="Provider priority"]')?.getAttribute('aria-busy')).toBe('true');
+    expect(Array.from(container.querySelectorAll<HTMLButtonElement>('.provider-row button')).every((item) => item.disabled)).toBe(true);
+    await act(async () => { rejectSave?.('Could not save provider order'); });
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe('Could not save provider order');
+    expect(container.querySelector('.provider-row')?.textContent).toContain('1. GitHub');
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Move GitHub down');
+  });
+
+  it('reports provider loading failure instead of displaying a default order', async () => {
+    invoke.mockImplementation((command: string) => {
+      if (command === 'list_providers') return Promise.reject('Provider database unavailable');
+      if (command === 'has_curseforge_api_key') return Promise.resolve(false);
+      return Promise.resolve();
+    });
+    await act(async () => { button('Providers').click(); });
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe('Provider database unavailable');
+    expect(container.querySelector('.provider-list')).toBeNull();
+  });
+
+  it.each([['github', 'GitHub'], ['curseforge', 'CurseForge']])('shows and clears the %s tag after a partial scan error', async (provider, label) => {
+    let matched = true;
+    invoke.mockImplementation((command: string) => {
+      if (command === 'scan_installation') return Promise.reject('Another add-on: provider rate limit reached');
+      if (command === 'clear_addon_provider') matched = false;
+      if (command === 'list_addons') return Promise.resolve([{
+        id: 'addon', relativePath: 'Example', status: 'unmanaged', newSincePreviousScan: false,
+        modules: [{ relativePath: 'Example.toc', title: 'Example add-on', version: '1.0', warnings: [] }],
+        providerRef: matched ? {
+          provider, projectId: 'owner/example', latestVersion: 'v2.0',
+          lastCheckedAt: '2027-01-02T12:00:00Z', lastError: 'Request timed out',
+        } : null,
+      }]);
+      return Promise.resolve();
+    });
+    await act(async () => { button('Rescan').click(); });
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('Another add-on');
+    expect(container.querySelector('.addon-heading .provider-badge')?.textContent).toBe(label);
+    expect(container.querySelector('.addon-provider')?.textContent).toContain('owner/example');
+    expect(container.querySelector('.addon-provider')?.textContent).toContain('Latest release: v2.0');
+    expect(container.querySelector('.addon-provider')?.textContent).toContain('Request timed out');
+    expect(container.querySelector('.match-announcement')).toBeNull();
+    await act(async () => { button('Clear provider match').click(); });
+    expect(invoke).toHaveBeenCalledWith('clear_addon_provider', { folderId: 'addon' });
+    expect(container.querySelector('.provider-badge')).toBeNull();
+    expect(container.querySelector('.addon-provider')).toBeNull();
+    expect(document.activeElement).toBe(button('Rescan'));
+    expect(container.querySelector('[role="status"]')?.textContent).toContain('Provider match cleared');
+    expect(invoke.mock.calls.filter(([command]) => command === 'scan_installation')).toHaveLength(1);
+  });
+
+  it('clears a persisted match without a scan and reports reset failures without a success message', async () => {
+    let matched = true;
+    let failClear = true;
+    invoke.mockImplementation((command: string) => {
+      if (command === 'list_installations') return Promise.resolve([
+        { id: 'game', name: 'WoW', addonsPath: '/AddOns', lastScannedAt: null },
+      ]);
+      if (command === 'clear_addon_provider') {
+        if (failClear) return Promise.reject('Could not clear provider match');
+        matched = false;
+      }
+      if (command === 'list_addons') return Promise.resolve([{
+        id: 'addon', relativePath: 'Example', status: 'unmanaged', modules: [], newSincePreviousScan: false,
+        providerRef: matched ? {
+          provider: 'github', projectId: 'owner/example', latestVersion: 'v2',
+          lastCheckedAt: null, lastError: null,
+        } : null,
+      }]);
+      return Promise.resolve([]);
+    });
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    await act(async () => { root.render(<App />); });
+    await act(async () => { button('Clear provider match').click(); });
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe('Could not clear provider match');
+    expect(container.querySelector('.match-announcement')).toBeNull();
+    expect(container.querySelector('.addon-provider')).not.toBeNull();
+    failClear = false;
+    await act(async () => { button('Clear provider match').click(); });
+    expect(container.querySelector('.addon-provider')).toBeNull();
+    expect(document.activeElement).toBe(button('Rescan'));
+    expect(container.querySelector('.match-announcement')?.textContent).toContain('Provider match cleared');
+    expect(invoke).not.toHaveBeenCalledWith('scan_installation', expect.anything());
+  });
+
+  it('does not display scan results from a previously selected installation', async () => {
+    let finishScan: (() => void) | undefined;
+    invoke.mockImplementation((command: string, args?: { installationId: string }) => {
+      if (command === 'list_installations') return Promise.resolve([
+        { id: 'game', name: 'WoW', addonsPath: '/AddOns', lastScannedAt: null },
+        { id: 'other', name: 'Classic', addonsPath: '/Classic/AddOns', lastScannedAt: null },
+      ]);
+      if (command === 'scan_installation') return new Promise<void>((resolve) => { finishScan = resolve; });
+      if (command === 'list_addons') return Promise.resolve([{
+        id: args?.installationId, relativePath: args?.installationId, status: 'unmanaged',
+        newSincePreviousScan: false, modules: [], providerRef: null,
+      }]);
+      return Promise.resolve([]);
+    });
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    await act(async () => { root.render(<App />); });
+    await act(async () => { button('Rescan').click(); });
+    expect(button('Scanning…').disabled).toBe(true);
+    expect(button('Add installation').disabled).toBe(true);
+    expect(button('Add installation').title).toContain('Wait for the current scan');
+    const selector = container.querySelector<HTMLSelectElement>('select')!;
+    await act(async () => {
+      selector.value = 'other';
+      selector.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => { finishScan?.(); });
+    expect(container.querySelector('.folder-name')?.textContent).toBe('other');
+    expect(button('Rescan').disabled).toBe(false);
+  });
+
+  it('refreshes local mutations immediately and queues a provider check for the affected installation', async () => {
+    const pending = new Map<string, () => void>();
+    let deleted = false;
+    invoke.mockImplementation((command: string, args?: { installationId: string }) => {
+      if (command === 'list_installations') return Promise.resolve([
+        { id: 'game', name: 'WoW', addonsPath: '/AddOns', lastScannedAt: null },
+        { id: 'other', name: 'Classic', addonsPath: '/Classic/AddOns', lastScannedAt: null },
+      ]);
+      if (command === 'scan_installation') return new Promise<void>((resolve) => {
+        pending.set(args!.installationId, resolve);
+      });
+      if (command === 'delete_addon_folder') {
+        deleted = true;
+        return Promise.resolve();
+      }
+      if (command === 'list_addons') return Promise.resolve([{
+        id: args?.installationId, relativePath: args?.installationId,
+        status: args?.installationId === 'other' && deleted ? 'missing' : 'unmanaged',
+        newSincePreviousScan: false, modules: [], providerRef: null,
+      }]);
+      return Promise.resolve([]);
+    });
+    vi.mocked(window.confirm).mockReturnValue(true);
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    await act(async () => { root.render(<App />); });
+    await act(async () => { button('Rescan').click(); });
+    const selector = container.querySelector<HTMLSelectElement>('select')!;
+    await act(async () => {
+      selector.value = 'other';
+      selector.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => { button('Delete').click(); });
+    expect(invoke).toHaveBeenCalledWith('delete_addon_folder', { folderId: 'other' });
+    expect(container.querySelector('.status')?.textContent).toBe('missing');
+    expect(container.querySelector('.delete-button')).toBeNull();
+    expect(invoke.mock.calls.filter(([command]) => command === 'scan_installation')).toEqual([
+      ['scan_installation', { installationId: 'game' }],
+    ]);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    await act(async () => { pending.get('game')?.(); });
+    expect(invoke).toHaveBeenCalledWith('scan_installation', { installationId: 'other', refreshLocal: false });
+    expect(container.querySelector('.folder-name')?.textContent).toBe('other');
+    expect(button('Scanning…').disabled).toBe(true);
+    await act(async () => { pending.get('other')?.(); });
+    expect(button('Rescan').disabled).toBe(false);
+    expect(container.querySelector('.status')?.textContent).toBe('missing');
+  });
+
+  it('coalesces multiple mutations during a scan and refreshes after a stale scan error', async () => {
+    const pending: Array<{ resolve: () => void; reject: (reason: string) => void }> = [];
+    const removed = new Set<string>();
+    invoke.mockImplementation((command: string, args?: { folderId: string }) => {
+      if (command === 'list_installations') return Promise.resolve([
+        { id: 'game', name: 'WoW', addonsPath: '/AddOns', lastScannedAt: null },
+      ]);
+      if (command === 'scan_installation') return new Promise<void>((resolve, reject) => {
+        pending.push({ resolve, reject });
+      });
+      if (command === 'delete_addon_folder') {
+        removed.add(args!.folderId);
+        return Promise.resolve();
+      }
+      if (command === 'list_addons') return Promise.resolve(['First', 'Second'].map((id) => ({
+        id, relativePath: id, status: removed.has(id) ? 'missing' : 'unmanaged',
+        newSincePreviousScan: false, modules: [], providerRef: null,
+      })));
+      return Promise.resolve([]);
+    });
+    vi.mocked(window.confirm).mockReturnValue(true);
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    await act(async () => { root.render(<App />); });
+    await act(async () => { button('Rescan').click(); });
+    await act(async () => { button('Delete').click(); });
+    await act(async () => { button('Delete').click(); });
+    expect(container.querySelectorAll('.status-missing')).toHaveLength(2);
+    expect(pending).toHaveLength(1);
+    await act(async () => { pending[0].reject('Add-ons changed during the release check.'); });
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(pending).toHaveLength(2);
+    expect(invoke).toHaveBeenLastCalledWith('scan_installation', { installationId: 'game', refreshLocal: false });
+    await act(async () => { pending[1].resolve(); });
+    expect(pending).toHaveLength(2);
+    expect(button('Rescan').disabled).toBe(false);
+  });
+
   it('requires confirmation before deleting an add-on', async () => {
     const confirmMock = vi.mocked(window.confirm);
     confirmMock.mockReturnValue(false);
@@ -349,6 +602,27 @@ describe('add-on layout', () => {
     expect(container.textContent).not.toContain('secret-key-value');
   });
 
+  it('links GitHub results to their full repository names', async () => {
+    invoke.mockImplementation((command: string) => {
+      if (command === 'search_remote_addons') return Promise.resolve([{
+        provider: 'github', id: 'owner/raid', name: 'raid', summary: '',
+        websiteUrl: 'https://github.com/owner/raid',
+      }]);
+      return Promise.resolve([]);
+    });
+    await act(async () => { button('Discover').click(); });
+    const search = container.querySelector<HTMLInputElement>('#remote-addon-search');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(search, 'raid');
+      search?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { button('Search').click(); });
+    const link = container.querySelector<HTMLAnchorElement>('.remote-addon-card a');
+    expect(link?.textContent).toContain('owner/raid');
+    expect(link?.href).toBe('https://github.com/owner/raid');
+    expect(link?.target).toBe('_blank');
+  });
+
   it('shows CurseForge search results, release metadata, and the empty state', async () => {
     invoke.mockImplementation((command: string) => {
       if (command === 'has_curseforge_api_key') return Promise.resolve(true);
@@ -381,6 +655,7 @@ describe('add-on layout', () => {
     expect(container.textContent).toContain('Raid Helper');
     expect(container.textContent).toContain('CurseForge');
     expect(container.textContent).toContain('Raid planning tools');
+    expect(container.querySelector('.repo-link')).toBeNull();
 
     await act(async () => { button('View releases').click(); });
     expect(invoke).toHaveBeenCalledWith('list_remote_releases', { provider: 'CurseForge', addonId: '42' });

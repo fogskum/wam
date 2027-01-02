@@ -54,6 +54,8 @@ nav { display: grid; gap: 6px; }
 .addon-list .addon-actions { grid-column: 3; grid-row: 1; margin: 0; }
 .addon-list .module:first-child { border-top: 0; margin-top: 0; padding-top: 0; }
 .addon-heading { display: flex; align-items: start; justify-content: space-between; gap: 12px; }
+.addon-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+.provider-badge[data-provider="curseforge"] { border-color: #895336; color: #ffceae; background: #482d23; }
 .addon-heading h2 { margin: 0; min-width: 0; overflow-wrap: anywhere; font-size: 16px; }
 .status { border-radius: 999px; padding: 3px 8px; font-size: 11px; background: #314054; text-transform: capitalize; }
 .status-adopted { background: #1f5d49; }
@@ -71,6 +73,22 @@ nav { display: grid; gap: 6px; }
 .activity-panel { flex: 1 1 0; min-height: 0; padding: 24px; overflow-y: auto; }
 .activity-panel h1 { margin: 0 0 16px; font-size: 20px; }
 .discover-panel { flex: 1 1 0; min-height: 0; padding: 24px; overflow-y: auto; }
+.providers-panel { flex: 1 1 0; min-height: 0; padding: 24px; overflow-y: auto; }
+.providers-panel h1 { margin: 0; font-size: 22px; }
+.providers-panel > p { max-width: 70ch; color: #9aa7b8; line-height: 1.5; }
+.providers-panel .discover-error { color: #ffdada; }
+.provider-announcement:empty { margin: 0; }
+.provider-list { display: grid; gap: 12px; margin: 20px 0; padding: 0; list-style: none; }
+.provider-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; border: 1px solid #293241; border-radius: 8px; padding: 16px; background: #171c24; }
+.provider-details { flex: 1 1 220px; min-width: 0; }
+.provider-details label { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 14px; }
+.provider-details input { margin: 0; accent-color: #4da7df; }
+.provider-details p { max-width: 65ch; margin: 8px 0 0; color: #9aa7b8; line-height: 1.5; }
+.provider-order-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.provider-order-actions .secondary-button { margin: 0; }
+.addon-provider { display: grid; justify-items: start; gap: 6px; margin-bottom: 12px; overflow-wrap: anywhere; font-size: 12px; }
+.addon-provider small { color: #9aa7b8; line-height: 1.5; }
+.match-announcement { flex: none; margin: 16px 24px 0; color: #9aa7b8; }
 .discover-heading { display: flex; flex-wrap: wrap; align-items: start; justify-content: space-between; gap: 12px; margin-bottom: 20px; }
 .discover-heading h1 { margin: 0; font-size: 22px; }
 .discover-heading p, .key-setup p { margin: 7px 0 0; color: #9aa7b8; line-height: 1.5; }
@@ -92,6 +110,8 @@ nav { display: grid; gap: 6px; }
 .remote-addon-card.selected { border-color: #4a86b2; }
 .remote-addon-details { flex: 1 1 280px; min-width: 0; }
 .remote-addon-title { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.repo-link { color: #8acbff; font-size: 13px; overflow-wrap: anywhere; text-underline-offset: 3px; }
+.repo-link:hover { color: #c6e4fa; }
 .remote-addon-title h2 { margin: 0; overflow-wrap: anywhere; font-size: 16px; }
 .remote-addon-details p { margin: 7px 0 0; overflow-wrap: anywhere; color: #9aa7b8; line-height: 1.45; }
 .remote-addon-card > .secondary-button { margin: 0; }
@@ -125,6 +145,7 @@ nav { display: grid; gap: 6px; }
   .addon-grid { padding: 12px; }
   .error-banner { margin: 12px 12px 0; }
   .discover-panel { padding: 16px 12px; }
+  .providers-panel { padding: 16px 12px; }
   .key-setup { grid-template-columns: minmax(0, 1fr); }
   .release-panel { padding: 12px; }
 }

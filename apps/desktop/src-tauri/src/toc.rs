@@ -87,6 +87,11 @@ pub fn parse_toc(path: &Path) -> Result<TocModule, TocError> {
         dependencies: split_list("dependencies"),
         optional_dependencies: split_list("optionaldeps"),
         unknown_fields,
+        provider_hints: fields
+            .iter()
+            .filter(|(key, _)| matches!(key.as_str(), "x-github" | "x-repository" | "x-curse-project-id"))
+            .map(|(key, values)| (key.clone(), values.clone()))
+            .collect(),
         warnings: warnings.into_iter().chain(
             Vec::<String>::new(),
         ).collect(),

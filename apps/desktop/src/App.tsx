@@ -15,6 +15,25 @@ interface AddonFolder {
   status: 'adopted' | 'unmanaged' | 'missing';
   modules: TocModule[];
   newSincePreviousScan: boolean;
+  providerRef: {
+    provider: string;
+    projectId: string;
+    latestVersion: string | null;
+    lastCheckedAt: string | null;
+    lastError: string | null;
+  } | null;
+}
+
+function providerLabel(id: string) {
+  if (id === 'github') return 'GitHub';
+  if (id === 'curseforge') return 'CurseForge';
+  return id;
+}
+
+interface AddonProvider {
+  scanEnabled: boolean;
+  id: string;
+  name: string;
 }
 
 interface TocModule {
@@ -71,7 +90,7 @@ type InstallationNameForm =
   | { mode: 'rename'; installationId: string };
 
 export default function App() {
-  const [page, setPage] = useState<'addons' | 'discover' | 'activity'>('addons');
+  const [page, setPage] = useState<'addons' | 'discover' | 'providers' | 'activity'>('addons');
   const [installations, setInstallations] = useState<Installation[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [addons, setAddons] = useState<AddonFolder[]>([]);
@@ -96,18 +115,34 @@ export default function App() {
   const [remoteReleases, setRemoteReleases] = useState<RemoteRelease[]>([]);
   const [releaseState, setReleaseState] = useState<'idle' | 'loading' | 'loaded'>('idle');
   const [releaseError, setReleaseError] = useState<string | null>(null);
+  const [providers, setProviders] = useState<AddonProvider[]>([]);
+  const [providerState, setProviderState] = useState<'loading' | 'loaded' | 'error'>('loading');
+  const [providerError, setProviderError] = useState<string | null>(null);
+  const [savingProviders, setSavingProviders] = useState(false);
+  const [providerAnnouncement, setProviderAnnouncement] = useState('');
+  const [scanning, setScanning] = useState(false);
+  const [clearingProvider, setClearingProvider] = useState<string | null>(null);
+  const [matchAnnouncement, setMatchAnnouncement] = useState('');
   const addButtonRef = useRef<HTMLButtonElement>(null);
   const renameButtonRef = useRef<HTMLButtonElement>(null);
+  const rescanButtonRef = useRef<HTMLButtonElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
   const focusAfterClose = useRef<InstallationNameForm['mode'] | null>(null);
   const searchRequest = useRef(0);
   const releaseRequest = useRef(0);
   const keyCheckRequest = useRef(0);
+  const selectedInstallation = useRef(selectedId);
+  const scanInProgress = useRef(false);
+  const pendingScans = useRef(new Map<string, boolean>());
+  const inventoryRequest = useRef(0);
+  const providerListRef = useRef<HTMLOListElement>(null);
+  const providerFocus = useRef<{ id: string; direction: -1 | 1 } | null>(null);
   const searchTerm = addonSearch.trim().toLowerCase();
   const filteredAddons = addons.filter((addon) => {
     if (!searchTerm) return true;
     return [
       addon.relativePath,
+      addon.providerRef?.provider,
       ...addon.modules.flatMap((module) => [
         module.title,
         module.author,
@@ -122,15 +157,26 @@ export default function App() {
   useEffect(() => {
     if (nameForm) {
       nameInputRef.current?.focus();
-    } else if (focusAfterClose.current) {
+    } else if (!scanning && focusAfterClose.current) {
       (focusAfterClose.current === 'add' ? addButtonRef : renameButtonRef).current?.focus();
       focusAfterClose.current = null;
     }
-  }, [nameForm]);
+  }, [nameForm, scanning]);
 
   useEffect(() => {
     if (nameError && !savingName) nameInputRef.current?.focus();
   }, [nameError, savingName]);
+
+  useEffect(() => {
+    if (savingProviders || !providerFocus.current) return;
+    const { id, direction } = providerFocus.current;
+    const row = Array.from(providerListRef.current?.children ?? [])
+      .find((element) => element.getAttribute('data-provider') === id);
+    const buttons = row?.querySelectorAll<HTMLButtonElement>('button');
+    const preferred = buttons?.[direction === -1 ? 0 : 1];
+    (preferred && !preferred.disabled ? preferred : Array.from(buttons ?? []).find((item) => !item.disabled))?.focus();
+    providerFocus.current = null;
+  }, [providers, savingProviders]);
 
   async function refresh() {
     const items = await invoke<Installation[]>('list_installations');
@@ -138,27 +184,118 @@ export default function App() {
     if (!selectedId && items.length > 0) setSelectedId(items[0].id);
   }
 
-  async function rescan() {
-    if (!selectedId) return;
+  async function refreshInventory(installationId: string) {
+    if (selectedInstallation.current !== installationId) return false;
+    const requestId = ++inventoryRequest.current;
+    const args = { installationId };
+    const results = await Promise.allSettled([
+      invoke<AddonFolder[]>('list_addons', args),
+      invoke<ManagedPackage[]>('list_managed_packages', args),
+      invoke<AddonOperation[]>('list_addon_operations', args),
+    ] as const);
+    if (requestId !== inventoryRequest.current || selectedInstallation.current !== installationId) return false;
+    const [folders, managed, activity] = results;
+    if (folders.status === 'fulfilled') setAddons(Array.isArray(folders.value) ? folders.value : []);
+    if (managed.status === 'fulfilled') setPackages(Array.isArray(managed.value) ? managed.value : []);
+    if (activity.status === 'fulfilled') setOperations(Array.isArray(activity.value) ? activity.value : []);
+    for (const result of results) {
+      if (result.status === 'rejected') setError(String(result.reason));
+    }
+    return folders.status === 'fulfilled';
+  }
+
+  async function scanInstallation(installationId: string, refreshLocal = true) {
+    // Coalesce pending checks for the same installation, preserving any full rescan request.
+    pendingScans.current.set(installationId, refreshLocal || pendingScans.current.get(installationId) === true);
+    if (scanInProgress.current) return;
+    scanInProgress.current = true;
+    setScanning(true);
+    setMatchAnnouncement('');
     try {
-      setError(null);
-      await invoke('scan_installation', { installationId: selectedId });
-      setAddons(await invoke<AddonFolder[]>('list_addons', { installationId: selectedId }));
-    } catch (cause) {
-      setError(String(cause));
+      for (const [id, local] of pendingScans.current) {
+        pendingScans.current.delete(id);
+        try {
+          await invoke('scan_installation', local ? { installationId: id } : { installationId: id, refreshLocal: false });
+        } catch (cause) {
+          if (selectedInstallation.current === id && !pendingScans.current.has(id)) setError(String(cause));
+        }
+        await refreshInventory(id);
+      }
+    } finally {
+      scanInProgress.current = false;
+      setScanning(false);
     }
   }
 
-  async function refreshManagement() {
-    if (!selectedId) {
-      setPackages([]);
-      setOperations([]);
-      return;
+  async function refreshAfterMutation(installationId: string) {
+    // The local mutation already scanned the filesystem in the database transaction flow.
+    const refresh = refreshInventory(installationId);
+    void scanInstallation(installationId, false);
+    await refresh;
+  }
+
+  async function rescan() {
+    if (selectedId) {
+      setError(null);
+      await scanInstallation(selectedId);
     }
-    const nextPackages = await invoke<ManagedPackage[]>('list_managed_packages', { installationId: selectedId });
-    const nextOperations = await invoke<AddonOperation[]>('list_addon_operations', { installationId: selectedId });
-    setPackages(Array.isArray(nextPackages) ? nextPackages : []);
-    setOperations(Array.isArray(nextOperations) ? nextOperations : []);
+  }
+
+  async function setProviderScanEnabled(providerId: string, enabled: boolean) {
+    if (savingProviders) return;
+    setSavingProviders(true);
+    setProviderError(null);
+    setProviderAnnouncement('');
+    try {
+      await invoke('set_provider_scan_enabled', { providerId, enabled });
+      setProviders((current) => current.map((provider) =>
+        provider.id === providerId ? { ...provider, scanEnabled: enabled } : provider
+      ));
+    } catch (cause) {
+      setProviderError(String(cause));
+    } finally {
+      setSavingProviders(false);
+    }
+  }
+
+  async function moveProvider(index: number, direction: -1 | 1) {
+    if (savingProviders) return;
+    const destination = index + direction;
+    if (destination < 0 || destination >= providers.length) return;
+    const reordered = [...providers];
+    [reordered[index], reordered[destination]] = [reordered[destination], reordered[index]];
+    setSavingProviders(true);
+    providerFocus.current = { id: providers[index].id, direction };
+    setProviderError(null);
+    setProviderAnnouncement('');
+    try {
+      await invoke('set_provider_order', { providerIds: reordered.map((provider) => provider.id) });
+      setProviders(reordered);
+      setProviderAnnouncement(`${providers[index].name} moved to priority ${destination + 1}.`);
+    } catch (cause) {
+      setProviderError(String(cause));
+    } finally {
+      setSavingProviders(false);
+    }
+  }
+
+  async function clearProvider(folderId: string) {
+    if (!selectedId || clearingProvider) return;
+    const installationId = selectedId;
+    setClearingProvider(folderId);
+    setError(null);
+    try {
+      await invoke('clear_addon_provider', { folderId });
+      const refreshed = await refreshInventory(installationId);
+      if (refreshed && selectedInstallation.current === installationId) {
+        setMatchAnnouncement('Provider match cleared. Rescan to match using the current priority.');
+        rescanButtonRef.current?.focus();
+      }
+    } catch (cause) {
+      if (selectedInstallation.current === installationId) setError(String(cause));
+    } finally {
+      setClearingProvider(null);
+    }
   }
 
   async function saveCurseForgeKey(event: FormEvent<HTMLFormElement>) {
@@ -237,19 +374,17 @@ export default function App() {
       });
       if (typeof selected !== 'string') return;
       await invoke('install_local_zip', { installationId: selectedId, archivePath: selected });
-      await rescan();
-      await refreshManagement();
+      await refreshAfterMutation(selectedId);
     } catch (cause) {
       setError(String(cause));
     }
   }
 
-  async function setPackageEnabled(packageId: string, enabled: boolean) {
+  async function setPackageEnabled(managedPackage: ManagedPackage, enabled: boolean) {
     try {
       setError(null);
-      await invoke('set_local_package_enabled', { packageId, enabled });
-      await rescan();
-      await refreshManagement();
+      await invoke('set_local_package_enabled', { packageId: managedPackage.id, enabled });
+      await refreshAfterMutation(managedPackage.installationId);
     } catch (cause) {
       setError(String(cause));
     }
@@ -264,20 +399,18 @@ export default function App() {
     try {
       setError(null);
       await invoke('remove_local_package', { packageId: managedPackage.id });
-      await rescan();
-      await refreshManagement();
+      await refreshAfterMutation(managedPackage.installationId);
     } catch (cause) {
       setError(String(cause));
     }
   }
 
-  async function rollbackOperation(operationId: string) {
+  async function rollbackOperation(operation: AddonOperation) {
     if (!window.confirm('Restore the backup for this operation?')) return;
     try {
       setError(null);
-      await invoke('rollback_addon_operation', { operationId });
-      await rescan();
-      await refreshManagement();
+      await invoke('rollback_addon_operation', { operationId: operation.id });
+      await refreshAfterMutation(operation.installationId);
     } catch (cause) {
       setError(String(cause));
     }
@@ -314,6 +447,10 @@ export default function App() {
   async function saveInstallationName(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!nameForm || savingName) return;
+    if (nameForm.mode === 'add' && scanInProgress.current) {
+      setNameError({ message: 'Wait for the current scan to finish before adding an installation.', invalidName: false });
+      return;
+    }
     const name = installationName.trim();
     if (!name) {
       setNameError({ message: 'Enter an installation name.', invalidName: true });
@@ -346,8 +483,7 @@ export default function App() {
         if (alreadyAdded) {
           setError(`This folder is already added as "${installation.name}". Use Rename to change its name.`);
         }
-        await invoke('scan_installation', { installationId: installation.id });
-        setAddons(await invoke<AddonFolder[]>('list_addons', { installationId: installation.id }));
+        await scanInstallation(installation.id);
       }
     } catch (cause) {
       if (installationAdded) {
@@ -364,15 +500,14 @@ export default function App() {
     try {
       setError(null);
       await invoke('adopt_addon', { folderId });
-      if (selectedId) {
-        setAddons(await invoke<AddonFolder[]>('list_addons', { installationId: selectedId }));
-      }
+      if (selectedId) await refreshInventory(selectedId);
     } catch (cause) {
       setError(String(cause));
     }
   }
 
   async function deleteAddon(addon: AddonFolder) {
+    if (!selectedId) return;
     if (!window.confirm(`Delete "${addon.relativePath}" from this installation?`)) return;
 
     const managedPackage = packages.find((item) => item.folders.includes(addon.relativePath));
@@ -384,8 +519,7 @@ export default function App() {
     try {
       setError(null);
       await invoke('delete_addon_folder', { folderId: addon.id });
-      await rescan();
-      await refreshManagement();
+      await refreshAfterMutation(selectedId);
     } catch (cause) {
       setError(String(cause));
     }
@@ -411,7 +545,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (page !== 'discover') return;
+    if (page !== 'discover' && page !== 'providers') return;
     let active = true;
     const requestId = ++keyCheckRequest.current;
     setKeyCheckError(null);
@@ -429,21 +563,35 @@ export default function App() {
   }, [page]);
 
   useEffect(() => {
-    if (!selectedId) {
-      setAddons([]);
-      setPackages([]);
-      setOperations([]);
-      return;
-    }
-    invoke<AddonFolder[]>('list_addons', { installationId: selectedId })
-      .then(setAddons)
-      .catch((cause) => setError(String(cause)));
-    invoke<ManagedPackage[]>('list_managed_packages', { installationId: selectedId })
-      .then((items) => setPackages(Array.isArray(items) ? items : []))
-      .catch((cause) => setError(String(cause)));
-    invoke<AddonOperation[]>('list_addon_operations', { installationId: selectedId })
-      .then((items) => setOperations(Array.isArray(items) ? items : []))
-      .catch((cause) => setError(String(cause)));
+    if (page !== 'providers') return;
+    let active = true;
+    setProviderState('loading');
+    setProviderError(null);
+    invoke<AddonProvider[]>('list_providers')
+      .then((items) => {
+        if (!Array.isArray(items) || items.length === 0) throw new Error('Invalid provider list.');
+        if (active) {
+          setProviders(items);
+          setProviderState('loaded');
+        }
+      })
+      .catch((cause) => {
+        if (active) {
+          setProviderError(String(cause));
+          setProviderState('error');
+        }
+      });
+    return () => { active = false; };
+  }, [page]);
+
+  useEffect(() => {
+    selectedInstallation.current = selectedId;
+    inventoryRequest.current += 1;
+    setMatchAnnouncement('');
+    setAddons([]);
+    setPackages([]);
+    setOperations([]);
+    if (selectedId) void refreshInventory(selectedId);
   }, [selectedId]);
 
   return (
@@ -453,10 +601,11 @@ export default function App() {
         <nav aria-label="Primary navigation">
           <button className={`nav-item${page === 'addons' ? ' active' : ''}`} aria-current={page === 'addons' ? 'page' : undefined} onClick={() => setPage('addons')}>My Add-ons</button>
           <button className={`nav-item${page === 'discover' ? ' active' : ''}`} aria-current={page === 'discover' ? 'page' : undefined} onClick={() => setPage('discover')}>Discover</button>
+          <button className={`nav-item${page === 'providers' ? ' active' : ''}`} aria-current={page === 'providers' ? 'page' : undefined} onClick={() => setPage('providers')}>Providers</button>
           <button className="nav-item" disabled>Profiles</button>
           <button className={`nav-item${page === 'activity' ? ' active' : ''}`} aria-current={page === 'activity' ? 'page' : undefined} onClick={() => setPage('activity')}>Activity</button>
         </nav>
-        <button ref={addButtonRef} className="secondary-button" onClick={chooseFolder} disabled={!!nameForm}>Add installation</button>
+        <button ref={addButtonRef} className="secondary-button" onClick={chooseFolder} disabled={!!nameForm || scanning} title={scanning ? 'Wait for the current scan to finish before adding an installation.' : undefined}>Add installation</button>
       </aside>
       <section className="content">
         <header className="topbar">
@@ -472,7 +621,7 @@ export default function App() {
             <button ref={renameButtonRef} className="secondary-button" onClick={startRename} disabled={!selectedId || !!nameForm}>Rename</button>
             <button className="secondary-button" onClick={exportDiagnostics}>Export diagnostics</button>
             <button className="secondary-button" onClick={installLocalZip} disabled={!selectedId}>Install ZIP</button>
-            <button className="primary-button" onClick={rescan} disabled={!selectedId}>Rescan</button>
+            <button ref={rescanButtonRef} className="primary-button" onClick={rescan} disabled={!selectedId || scanning || !!nameForm}>{scanning ? 'Scanning…' : 'Rescan'}</button>
           </div>
         </header>
         {error && <div className="error-banner" role="alert">{error}</div>}
@@ -503,9 +652,9 @@ export default function App() {
             <header className="discover-heading">
               <div>
                 <h1 id="discover-title">Discover add-ons</h1>
-                <p>Search CurseForge add-ons and view their releases. Remote installation is not available yet.</p>
+                <p>Search providers in priority order and view releases. GitHub prioritizes WoW topics and Lua, then checks top results for .toc files and ZIP releases. Matches are not verified for compatibility. Remote installation is not available yet.</p>
               </div>
-              <span className="provider-badge">CurseForge</span>
+              <span className="provider-badge">GitHub · CurseForge</span>
             </header>
 
             <section className="key-setup" aria-labelledby="curseforge-key-title">
@@ -537,7 +686,7 @@ export default function App() {
             </section>
 
             <form className="remote-search-form" onSubmit={searchRemoteAddons}>
-              <label htmlFor="remote-addon-search">Search CurseForge add-ons</label>
+              <label htmlFor="remote-addon-search">Search add-ons</label>
               <div className="remote-search-controls">
                 <input
                   id="remote-addon-search"
@@ -551,7 +700,7 @@ export default function App() {
                 </button>
               </div>
               {searchError && <p className="discover-error" role="alert">Search failed: {searchError}</p>}
-              {searchState === 'loading' && <p className="discover-status" role="status">Searching CurseForge…</p>}
+              {searchState === 'loading' && <p className="discover-status" role="status">Searching providers…</p>}
               {searchState === 'loaded' && !searchError && remoteResults.length === 0 && (
                 <p className="discover-empty" role="status">No add-ons found. Try a different search.</p>
               )}
@@ -564,7 +713,12 @@ export default function App() {
                     <div className="remote-addon-details">
                       <div className="remote-addon-title">
                         <h2>{addon.name}</h2>
-                        <span className="provider-badge">{addon.provider}</span>
+                        <span className="provider-badge">{providerLabel(addon.provider)}</span>
+                        {addon.provider.toLowerCase() === 'github' && addon.websiteUrl?.startsWith('https://github.com/') && (
+                          <a className="repo-link" href={addon.websiteUrl} target="_blank" rel="noopener noreferrer">
+                            {addon.id}<span aria-hidden="true"> ↗</span>
+                          </a>
+                        )}
                       </div>
                       <p>{addon.summary || 'No description provided.'}</p>
                     </div>
@@ -602,6 +756,65 @@ export default function App() {
               </section>
             )}
           </section>
+        ) : page === 'providers' ? (
+          <section className="providers-panel" aria-labelledby="providers-title">
+            <h1 id="providers-title">Providers</h1>
+            <p id="provider-order-help">
+              Move providers up or down to set matching priority. Each unmatched add-on uses the first provider
+              that verifies its declared project reference.
+            </p>
+            <p>
+              Disabled providers are skipped during scans. Existing matches stay saved, but release checks pause.
+              Clear an add-on’s match to use the new order on its next scan.
+            </p>
+            {providerState === 'loading' && <p role="status">Loading providers…</p>}
+            {providerError && <p className="discover-error" role="alert">{providerError}</p>}
+            <p className="provider-announcement" role="status" aria-live="polite">{providerAnnouncement}</p>
+            {providerState === 'loaded' && (
+              <ol ref={providerListRef} className="provider-list" aria-label="Provider priority" aria-describedby="provider-order-help" aria-busy={savingProviders}>
+                {providers.map((provider, index) => (
+                  <li className="provider-row" data-provider={provider.id} key={provider.id}>
+                    <div className="provider-details">
+                      <strong>{index + 1}. {provider.name}</strong>
+                      <label>
+                        <input
+                          type="checkbox"
+                          aria-label={`Enable ${provider.name} for scans`}
+                          checked={provider.scanEnabled}
+                          disabled={savingProviders}
+                          onChange={(event) => setProviderScanEnabled(provider.id, event.target.checked)}
+                        />
+                        Enabled for scans
+                      </label>
+                      <p>
+                        {provider.id === 'github'
+                          ? 'Public GitHub repositories. Matches X-GitHub or X-Repository metadata. No API key required.'
+                          : 'Matches X-Curse-Project-ID metadata. Requires a CurseForge API key.'}
+                      </p>
+                    </div>
+                    <div className="provider-order-actions">
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        aria-label={`Move ${provider.name} up`}
+                        disabled={savingProviders || index === 0}
+                        onClick={() => moveProvider(index, -1)}
+                      >Move up</button>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        aria-label={`Move ${provider.name} down`}
+                        disabled={savingProviders || index === providers.length - 1}
+                        onClick={() => moveProvider(index, 1)}
+                      >Move down</button>
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            )}
+            <p>Provider errors are reported, not treated as missing add-ons. Reordering does not change installed files.</p>
+            <button type="button" className="secondary-button" onClick={() => setPage('discover')}>Configure CurseForge API key</button>
+          </section>
         ) : page === 'activity' ? (
           <section className="activity-panel" aria-label="Activity history">
             <h1>Activity</h1>
@@ -614,7 +827,7 @@ export default function App() {
                   <time>{operation.startedAt}</time>
                 </div>
                 {operation.backupPath && operation.status !== 'Failed' && (
-                  <button className="secondary-button" onClick={() => rollbackOperation(operation.id)}>Rollback</button>
+                  <button className="secondary-button" onClick={() => rollbackOperation(operation)}>Rollback</button>
                 )}
               </article>
             ))}
@@ -622,6 +835,7 @@ export default function App() {
           </section>
         ) : (
         <>
+        {matchAnnouncement && <p className="match-announcement" role="status">{matchAnnouncement}</p>}
         {packages.length > 0 && (
           <section className="managed-packages" aria-label="Managed add-ons">
             {packages.map((addon) => (
@@ -631,7 +845,7 @@ export default function App() {
                   <span>{addon.enabled ? 'Enabled' : 'Disabled'}</span>
                   <small>{addon.folders.join(', ')}</small>
                 </div>
-                <button className="secondary-button" onClick={() => setPackageEnabled(addon.id, !addon.enabled)}>
+                <button className="secondary-button" onClick={() => setPackageEnabled(addon, !addon.enabled)}>
                   {addon.enabled ? 'Disable' : 'Enable'}
                 </button>
                 <button className="secondary-button" onClick={() => removePackage(addon)}>Remove</button>
@@ -658,11 +872,27 @@ export default function App() {
             <article className="addon-card" key={addon.id}>
               <div className="addon-info">
                 <div className="addon-heading">
-                  <h2>{addon.modules[0]?.title ?? addon.relativePath}</h2>
+                  <div className="addon-title">
+                    <h2>{addon.modules[0]?.title ?? addon.relativePath}</h2>
+                    {addon.providerRef && (
+                      <span className="provider-badge" data-provider={addon.providerRef.provider}>
+                        {providerLabel(addon.providerRef.provider)}
+                      </span>
+                    )}
+                  </div>
                   <span className={`status status-${addon.status.toLowerCase()}`}>{addon.status}</span>
                 </div>
                 {addon.newSincePreviousScan && <span className="new-state">New</span>}
                 <p className="folder-name">{addon.relativePath}</p>
+                {addon.providerRef && (
+                  <div className="addon-provider">
+                    <span>{addon.providerRef.projectId}</span>
+                    <span>Latest release: {addon.providerRef.latestVersion ?? 'Not available'}</span>
+                    {addon.providerRef.lastCheckedAt && <span>Last successful check: <time dateTime={addon.providerRef.lastCheckedAt}>{addon.providerRef.lastCheckedAt}</time></span>}
+                    <small>Provider metadata only; game compatibility and update availability are not verified.</small>
+                    {addon.providerRef.lastError && <span className="discover-error" role="note">Release check failed: {addon.providerRef.lastError}</span>}
+                  </div>
+                )}
               </div>
               <div className="addon-actions">
                 {addon.status === 'unmanaged' && (
@@ -674,6 +904,13 @@ export default function App() {
                   <button className="secondary-button delete-button" onClick={() => deleteAddon(addon)}>
                     Delete
                   </button>
+                )}
+                {addon.providerRef && (
+                  <button
+                    className="secondary-button"
+                    onClick={() => clearProvider(addon.id)}
+                    disabled={clearingProvider !== null || scanning}
+                  >{clearingProvider === addon.id ? 'Clearing match…' : 'Clear provider match'}</button>
                 )}
               </div>
               <div className="addon-modules">

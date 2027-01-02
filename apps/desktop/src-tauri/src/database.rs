@@ -7,7 +7,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Component;
 
-use crate::domain::{AddonFolder, AddonOperation, FolderStatus, Installation, ManagedPackage, TocModule};
+use crate::domain::{AddonFolder, AddonOperation, FolderStatus, Installation, ManagedPackage, TocModule, ProviderReference};
+use crate::providers::{FolderCheck, ProviderInfo, PROVIDERS};
 use crate::package_manager::{
     install_from_zip, remove_managed_folders, restore_backup, set_disabled, top_level_folders, PackageError,
 };
@@ -15,6 +16,8 @@ use crate::scanner::{now, scan_addons_directory, validate_addons_directory, new_
 
 const MIGRATION_001: &str = include_str!("../migrations/001_initial.sql");
 const MIGRATION_002: &str = include_str!("../migrations/002_phase2.sql");
+const MIGRATION_004: &str = include_str!("../migrations/004_provider_scans.sql");
+const MIGRATION_003: &str = include_str!("../migrations/003_providers.sql");
 
 #[derive(Debug, Error)]
 pub enum DatabaseError {
@@ -38,6 +41,12 @@ pub enum DatabaseError {
     InvalidAddonFolderPath,
     #[error("could not remove add-on folder: {0}")]
     RemoveAddonFolder(#[source] std::io::Error),
+    #[error("Provider order must contain each implemented provider exactly once.")]
+    InvalidProviderOrder,
+    #[error("Add-ons or provider settings changed during the release check. Rescan to retry.")]
+    StaleProviderCheck,
+    #[error("The database schema is newer than this application supports.")]
+    UnsupportedSchema,
 }
 
 fn validate_installation_name(name: &str) -> Result<&str, DatabaseError> {
@@ -50,28 +59,29 @@ fn validate_installation_name(name: &str) -> Result<&str, DatabaseError> {
 
 pub struct Database {
     connection: Connection,
+    provider_revision: u64,
 }
 
 impl Database {
     pub fn open(path: &Path) -> Result<Self, DatabaseError> {
-        let connection = Connection::open(path)?;
+        let mut connection = Connection::open(path)?;
         connection.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
-        let migrated: Option<i64> = connection
-            .query_row(
-                "SELECT MAX(version) FROM schema_version",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        if migrated.is_none() {
-            connection.execute_batch(MIGRATION_001)?;
-            connection.execute_batch(MIGRATION_002)?;
-        } else if migrated == Some(1) {
-            connection.execute_batch(MIGRATION_002)?;
+        let has_schema: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version')",
+            [], |row| row.get(0),
+        )?;
+        let migrated: i64 = if has_schema {
+            connection.query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version", [], |row| row.get(0))?
+        } else { 0 };
+        if migrated > 4 { return Err(DatabaseError::UnsupportedSchema); }
+        for (version, sql) in [(1, MIGRATION_001), (2, MIGRATION_002), (3, MIGRATION_003), (4, MIGRATION_004)] {
+            if migrated < version {
+                let transaction = connection.transaction()?;
+                transaction.execute_batch(sql)?;
+                transaction.commit()?;
+            }
         }
-        Ok(Self { connection })
+        Ok(Self { connection, provider_revision: 0 })
     }
 
     pub fn list_installations(&self) -> Result<Vec<Installation>, DatabaseError> {
@@ -204,6 +214,7 @@ impl Database {
             params![timestamp, installation_id],
         )?;
         transaction.commit()?;
+        self.provider_revision += 1;
         Ok(())
     }
 
@@ -232,12 +243,14 @@ impl Database {
             } else {
                 FolderStatus::Unmanaged
             };
+            let provider_ref = self.provider_reference(installation_id, &relative_path)?;
             folders.push(AddonFolder {
                 id: id.clone(),
                 relative_path,
                 status,
                 modules: self.list_modules_for_folder(&id)?,
                 new_since_previous_scan: newly_seen,
+                provider_ref,
             });
         }
         Ok(folders)
@@ -246,7 +259,8 @@ impl Database {
     fn list_modules_for_folder(&self, folder_id: &str) -> Result<Vec<TocModule>, DatabaseError> {
         let mut statement = self.connection.prepare(
             "SELECT relative_path, title, author, version, interface_name, notes,
-                    dependencies_json, optional_dependencies_json, unknown_fields_json, warnings_json
+                    dependencies_json, optional_dependencies_json, unknown_fields_json, warnings_json,
+                    provider_hints_json
              FROM toc_modules WHERE addon_folder_id = ?1 ORDER BY relative_path",
         )?;
         let rows = statement.query_map([folder_id], |row| {
@@ -261,12 +275,13 @@ impl Database {
                 row.get::<_, String>(7)?,
                 row.get::<_, String>(8)?,
                 row.get::<_, String>(9)?,
+                row.get::<_, String>(10)?,
             ))
         })?;
         let mut modules = Vec::new();
         for row in rows {
             let (relative_path, title, author, version, interface_name, notes,
-                 dependencies, optional_dependencies, unknown_fields, warnings) = row?;
+                 dependencies, optional_dependencies, unknown_fields, warnings, provider_hints) = row?;
             modules.push(TocModule {
                 relative_path,
                 title,
@@ -278,9 +293,104 @@ impl Database {
                 optional_dependencies: serde_json::from_str(&optional_dependencies)?,
                 unknown_fields: serde_json::from_str(&unknown_fields)?,
                 warnings: serde_json::from_str(&warnings)?,
+                provider_hints: serde_json::from_str(&provider_hints)?,
             });
         }
         Ok(modules)
+    }
+
+    pub fn provider_revision(&self) -> u64 { self.provider_revision }
+
+    pub fn list_providers(&self) -> Result<Vec<ProviderInfo>, DatabaseError> {
+        let mut statement = self.connection.prepare("SELECT provider, scan_enabled FROM provider_priority ORDER BY position")?;
+        let ids = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if ids.len() != PROVIDERS.len() || ids.iter().any(|(id, _)| !PROVIDERS.iter().any(|(known, _)| id == known)) {
+            return Err(DatabaseError::InvalidProviderOrder);
+        }
+        Ok(ids.into_iter().map(|(id, scan_enabled)| {
+            let name = PROVIDERS.iter().find(|(known, _)| *known == id).unwrap().1.to_string();
+            ProviderInfo { id, name, scan_enabled }
+        }).collect())
+    }
+
+    pub fn set_provider_scan_enabled(&mut self, id: &str, enabled: bool) -> Result<(), DatabaseError> {
+        if self.connection.execute(
+            "UPDATE provider_priority SET scan_enabled = ?1 WHERE provider = ?2",
+            params![enabled, id],
+        )? == 0 {
+            return Err(DatabaseError::InvalidProviderOrder);
+        }
+        self.provider_revision += 1;
+        Ok(())
+    }
+
+    pub fn set_provider_order(&mut self, ids: &[String]) -> Result<(), DatabaseError> {
+        let unique: BTreeSet<_> = ids.iter().map(String::as_str).collect();
+        if ids.len() != PROVIDERS.len() || unique != PROVIDERS.iter().map(|(id, _)| *id).collect() {
+            return Err(DatabaseError::InvalidProviderOrder);
+        }
+        let transaction = self.connection.transaction()?;
+        // Free the unique priority slots without deleting provider settings.
+        transaction.execute("UPDATE provider_priority SET position = -position - 1", [])?;
+        for (position, id) in ids.iter().enumerate() {
+            if transaction.execute("UPDATE provider_priority SET position = ?2 WHERE provider = ?1", params![id, position as i64])? != 1 {
+                return Err(DatabaseError::InvalidProviderOrder);
+            }
+        }
+        transaction.commit()?;
+        self.provider_revision += 1;
+        Ok(())
+    }
+
+    fn provider_reference(&self, installation: &str, path: &str) -> Result<Option<ProviderReference>, DatabaseError> {
+        Ok(self.connection.query_row(
+            "SELECT provider, project_id, latest_version, last_checked_at, last_error
+             FROM addon_provider_refs WHERE installation_id = ?1 AND folder_key = ?2",
+            params![installation, path],
+            |row| Ok(ProviderReference {
+                provider: row.get(0)?, project_id: row.get(1)?, latest_version: row.get(2)?,
+                last_checked_at: row.get(3)?, last_error: row.get(4)?,
+            }),
+        ).optional()?)
+    }
+
+    pub fn clear_addon_provider(&mut self, folder_id: &str) -> Result<(), DatabaseError> {
+        let (installation, path): (String, String) = self.connection.query_row(
+            "SELECT installation_id, relative_path FROM addon_folders WHERE id = ?1", [folder_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?.ok_or(DatabaseError::AddonFolderNotFound)?;
+        self.connection.execute("DELETE FROM addon_provider_refs WHERE installation_id = ?1 AND folder_key = ?2",
+            params![installation, path])?;
+        self.provider_revision += 1;
+        Ok(())
+    }
+
+    pub fn save_provider_checks(&mut self, installation_id: &str, revision: u64, checks: &[FolderCheck]) -> Result<(), DatabaseError> {
+        if revision != self.provider_revision { return Err(DatabaseError::StaleProviderCheck); }
+        let transaction = self.connection.transaction()?;
+        for check in checks {
+            if let Some(reference) = &check.reference {
+                let path: String = transaction.query_row(
+                    "SELECT relative_path FROM addon_folders WHERE id = ?1 AND installation_id = ?2 AND present_in_latest_scan = 1",
+                    params![check.folder_id, installation_id], |row| row.get(0),
+                )?;
+                transaction.execute(
+                    "INSERT INTO addon_provider_refs
+                     (installation_id, folder_key, provider, project_id, latest_version, last_checked_at, last_error)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(installation_id, folder_key) DO UPDATE SET
+                     provider = excluded.provider, project_id = excluded.project_id,
+                     latest_version = excluded.latest_version, last_checked_at = excluded.last_checked_at,
+                     last_error = excluded.last_error",
+                    params![installation_id, path, reference.provider,
+                        reference.project_id, reference.latest_version, reference.last_checked_at, reference.last_error],
+                )?;
+            }
+        }
+        transaction.commit()?;
+        self.provider_revision += 1;
+        Ok(())
     }
 
     pub fn adopt_addon(&self, folder_id: &str) -> Result<(), DatabaseError> {
@@ -322,6 +432,7 @@ impl Database {
         if !folder_path.is_dir() {
             return Err(DatabaseError::AddonFolderNotFound);
         }
+        self.provider_revision += 1;
         fs::remove_dir_all(&folder_path).map_err(DatabaseError::RemoveAddonFolder)?;
         self.scan_installation(&installation_id)?;
         Ok(())
@@ -470,6 +581,7 @@ impl Database {
             "Installing local ZIP",
             None,
         )?;
+        self.provider_revision += 1;
         let install_result = install_from_zip(
             &archive_path,
             &addons_path,
@@ -577,6 +689,7 @@ impl Database {
             Some(&backup_path.to_string_lossy()),
         )?;
 
+        self.provider_revision += 1;
         match remove_managed_folders(&addons_path, &folders, &backup_path) {
             Ok(()) => {
                 self.connection.execute(
@@ -620,8 +733,31 @@ impl Database {
         let folders = folder_rows.collect::<Result<Vec<String>, _>>()?;
         drop(folder_statement);
 
+        self.provider_revision += 1;
         for folder in &folders {
+            let disabled = format!("{folder}.wam-disabled");
+            let (source, destination) = if enabled {
+                (disabled.as_str(), folder.as_str())
+            } else {
+                (folder.as_str(), disabled.as_str())
+            };
+            let renamed = addons_path.join(source).is_dir();
+            if renamed && addons_path.join(destination).exists() {
+                return Err(DatabaseError::Package(PackageError::UnmanagedConflict));
+            }
             set_disabled(&addons_path, folder, enabled)?;
+            if renamed {
+                let transaction = self.connection.transaction()?;
+                transaction.execute(
+                    "DELETE FROM addon_provider_refs WHERE installation_id = ?1 AND folder_key = ?2",
+                    params![installation_id, destination],
+                )?;
+                transaction.execute(
+                    "UPDATE addon_provider_refs SET folder_key = ?1 WHERE installation_id = ?2 AND folder_key = ?3",
+                    params![destination, installation_id, source],
+                )?;
+                transaction.commit()?;
+            }
         }
         self.connection.execute(
             "UPDATE managed_addon_packages SET enabled = ?1, updated_at = ?2 WHERE id = ?3",
@@ -679,6 +815,7 @@ impl Database {
             &format!("Rolling back operation: {summary}"),
             Some(&backup_path.to_string_lossy()),
         )?;
+        self.provider_revision += 1;
         match restore_backup(&addons_path, &backup_path, &folders) {
             Ok(()) => {
                 if let Some(package_id) = package_id.as_deref() {
@@ -709,8 +846,8 @@ fn insert_module(
     transaction.execute(
         "INSERT INTO toc_modules
          (id, addon_folder_id, relative_path, title, author, version, interface_name, notes,
-          dependencies_json, optional_dependencies_json, unknown_fields_json, warnings_json, content_hash)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, '')",
+          dependencies_json, optional_dependencies_json, unknown_fields_json, warnings_json, provider_hints_json, content_hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, '')",
         params![
             new_id(),
             folder_id,
@@ -724,6 +861,7 @@ fn insert_module(
             serde_json::to_string(&module.optional_dependencies)?,
             serde_json::to_string(&module.unknown_fields)?,
             serde_json::to_string(&module.warnings)?,
+            serde_json::to_string(&module.provider_hints)?,
         ],
     )?;
     Ok(())
@@ -735,6 +873,149 @@ mod tests {
     use crate::domain::FolderStatus;
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn provider_migration_upgrades_existing_databases_and_reopens_without_data_loss() {
+        for version in [0, 1, 2, 3] {
+            let root = tempdir().unwrap();
+            let path = root.path().join("db.sqlite");
+            if version > 0 {
+                let connection = rusqlite::Connection::open(&path).unwrap();
+                connection.execute_batch(super::MIGRATION_001).unwrap();
+                connection.execute(
+                    "INSERT INTO game_installations (id, name, addons_path, created_at) VALUES ('old', 'Existing', '/existing', 'before')", [],
+                ).unwrap();
+                if version >= 2 { connection.execute_batch(super::MIGRATION_002).unwrap(); }
+                if version == 3 { connection.execute_batch(super::MIGRATION_003).unwrap(); }
+            }
+            let database = Database::open(&path).unwrap();
+            let schema: i64 = database.connection.query_row("SELECT MAX(version) FROM schema_version", [], |row| row.get(0)).unwrap();
+            assert_eq!(schema, 4);
+            assert!(database.list_providers().unwrap().iter().all(|p| p.scan_enabled));
+            assert_eq!(database.list_installations().unwrap().len(), usize::from(version > 0));
+            assert_eq!(database.list_providers().unwrap()[0].id, "github");
+            drop(database);
+            assert_eq!(Database::open(&path).unwrap().list_providers().unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn failed_provider_migration_rolls_back_all_of_its_changes() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("db.sqlite");
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection.execute_batch(super::MIGRATION_001).unwrap();
+        connection.execute_batch(super::MIGRATION_002).unwrap();
+        connection.execute_batch("CREATE TABLE provider_priority (provider TEXT);").unwrap();
+        drop(connection);
+        assert!(Database::open(&path).is_err());
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let version: i64 = connection.query_row("SELECT MAX(version) FROM schema_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, 2);
+        let hints_column: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('toc_modules') WHERE name = 'provider_hints_json'", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(hints_column, 0);
+    }
+
+    #[test]
+    fn provider_order_is_validated_atomically_and_persisted() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("db.sqlite");
+        let mut database = Database::open(&path).unwrap();
+        database.set_provider_scan_enabled("github", false).unwrap();
+        database.set_provider_order(&["curseforge".into(), "github".into()]).unwrap();
+        for order in [vec![], vec!["github".into()], vec!["github".into(), "github".into()],
+            vec!["github".into(), "wago".into()]] {
+            assert!(matches!(database.set_provider_order(&order), Err(DatabaseError::InvalidProviderOrder)));
+            assert_eq!(database.list_providers().unwrap()[0].id, "curseforge");
+        }
+        drop(database);
+        let providers = Database::open(&path).unwrap().list_providers().unwrap();
+        assert_eq!(providers[0].id, "curseforge");
+        assert!(providers[0].scan_enabled);
+        assert!(!providers[1].scan_enabled);
+    }
+
+    #[test]
+    fn provider_identity_and_hints_survive_restart_rescan_disable_and_enable() {
+        use crate::domain::ProviderReference;
+        use crate::providers::FolderCheck;
+        use std::io::Write;
+        let root = tempdir().unwrap();
+        let addons = root.path().join("AddOns");
+        fs::create_dir(&addons).unwrap();
+        let archive = root.path().join("example.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        zip.start_file("Example/Example.toc", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"## Title: Example\n## X-GitHub: Owner/Example\n").unwrap();
+        zip.finish().unwrap();
+        let path = root.path().join("db.sqlite");
+        let mut database = Database::open(&path).unwrap();
+        let installation = database.add_installation("Test", &addons).unwrap();
+        let package = database.install_local_zip(&installation.id, &archive, &root.path().join("backups"), None).unwrap();
+        let folder = database.list_addons(&installation.id).unwrap().remove(0);
+        assert_eq!(folder.modules[0].provider_hints["x-github"], ["Owner/Example"]);
+        database.save_provider_checks(&installation.id, database.provider_revision(), &[FolderCheck {
+            folder_id: folder.id,
+            reference: Some(ProviderReference {
+                provider: "github".into(), project_id: "owner/example".into(),
+                latest_version: Some("v2".into()), last_checked_at: Some("checked".into()), last_error: None,
+            }), error: None,
+        }]).unwrap();
+        drop(database);
+        let mut database = Database::open(&path).unwrap();
+        for enabled in [false, true] {
+            database.set_local_package_enabled(&package.id, enabled).unwrap();
+            let folders = database.list_addons(&installation.id).unwrap();
+            let present = folders.iter().find(|folder| !matches!(folder.status, FolderStatus::Missing)).unwrap();
+            let reference = present.provider_ref.as_ref().unwrap();
+            assert_eq!(reference.provider, "github");
+            assert_eq!(reference.project_id, "owner/example");
+            assert_eq!(reference.latest_version.as_deref(), Some("v2"));
+        }
+        fs::create_dir(addons.join("Example.wam-disabled")).unwrap();
+        assert!(matches!(database.set_local_package_enabled(&package.id, false),
+            Err(DatabaseError::Package(crate::package_manager::PackageError::UnmanagedConflict))));
+        assert!(addons.join("Example/Example.toc").exists());
+        let folder = database.list_addons(&installation.id).unwrap().into_iter()
+            .find(|folder| !matches!(folder.status, FolderStatus::Missing)).unwrap();
+        database.clear_addon_provider(&folder.id).unwrap();
+        assert!(database.list_addons(&installation.id).unwrap().iter().all(|folder| folder.provider_ref.is_none()));
+    }
+
+    #[test]
+    fn independent_folders_with_disabled_suffix_have_separate_provider_identities() {
+        let root = tempdir().unwrap();
+        let addons = root.path().join("AddOns");
+        fs::create_dir_all(addons.join("Example")).unwrap();
+        fs::create_dir_all(addons.join("Example.wam-disabled")).unwrap();
+        let path = root.path().join("db.sqlite");
+        let mut database = Database::open(&path).unwrap();
+        let installation = database.add_installation("Test", &addons).unwrap();
+        database.scan_installation(&installation.id).unwrap();
+        let checks: Vec<_> = database.list_addons(&installation.id).unwrap().into_iter().map(|folder| {
+            super::FolderCheck {
+                folder_id: folder.id,
+                reference: Some(crate::domain::ProviderReference {
+                    provider: "github".into(), project_id: format!("owner/{}", folder.relative_path),
+                    latest_version: Some("v1".into()), last_checked_at: None, last_error: None,
+                }), error: None,
+            }
+        }).collect();
+        database.save_provider_checks(&installation.id, database.provider_revision(), &checks).unwrap();
+        drop(database);
+        let mut database = Database::open(&path).unwrap();
+        database.scan_installation(&installation.id).unwrap();
+        let folders = database.list_addons(&installation.id).unwrap();
+        assert_eq!(folders[0].provider_ref.as_ref().unwrap().provider, "github");
+        assert_eq!(folders[0].provider_ref.as_ref().unwrap().project_id, "owner/Example");
+        assert_eq!(folders[1].provider_ref.as_ref().unwrap().project_id, "owner/Example.wam-disabled");
+        database.clear_addon_provider(&folders[0].id).unwrap();
+        let folders = database.list_addons(&installation.id).unwrap();
+        assert!(folders[0].provider_ref.is_none());
+        assert!(folders[1].provider_ref.is_some());
+    }
 
     #[test]
     fn installation_names_are_persisted_without_changing_identity_or_addons() {

@@ -4,6 +4,7 @@ mod domain;
 mod paths;
 mod package_manager;
 mod providers;
+mod provider_scan;
 mod scanner;
 mod toc;
 
@@ -16,9 +17,10 @@ use database::Database;
 use domain::{AddonFolder, AddonOperation, Installation, ManagedPackage};
 
 struct AppState {
-    database: Mutex<Database>,
+    database: Arc<Mutex<Database>>,
     backup_directory: PathBuf,
     providers: Arc<providers::Registry>,
+    provider_scan: Arc<Mutex<()>>,
 }
 
 #[tauri::command]
@@ -47,8 +49,11 @@ async fn search_remote_addons(
     query: String,
 ) -> Result<Vec<providers::RemoteAddon>, String> {
     let registry = state.providers.clone();
+    let order = state.database.lock().map_err(|_| "Database lock failed.")?
+        .list_providers().map_err(|error| error.to_string())?
+        .into_iter().map(|provider| provider.id).collect::<Vec<_>>();
     tauri::async_runtime::spawn_blocking(move || {
-        registry.search(&query).map_err(|error| error.to_string())
+        registry.search(&query, &order).map_err(|error| error.to_string())
     })
     .await
     .map_err(|_| "Provider task failed.".to_string())?
@@ -106,11 +111,42 @@ fn rename_installation(
 }
 
 #[tauri::command]
-fn scan_installation(state: State<'_, AppState>, installation_id: String) -> Result<(), String> {
-    let mut database = state.database.lock().map_err(|_| "database lock failed")?;
-    database
-        .scan_installation(&installation_id)
-        .map_err(|error| error.to_string())
+async fn scan_installation(
+    state: State<'_, AppState>,
+    installation_id: String,
+    refresh_local: Option<bool>,
+) -> Result<(), String> {
+    let database = state.database.clone();
+    let providers = state.providers.clone();
+    let gate = state.provider_scan.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = gate.try_lock().map_err(|_| "An add-on scan is already running.")?;
+        provider_scan::scan(&database, &providers, &installation_id, refresh_local.unwrap_or(true))
+    }).await.map_err(|_| "Provider scan task failed.".to_string())?
+}
+
+#[tauri::command]
+fn list_providers(state: State<'_, AppState>) -> Result<Vec<providers::ProviderInfo>, String> {
+    state.database.lock().map_err(|_| "Database lock failed.")?
+        .list_providers().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn set_provider_scan_enabled(state: State<'_, AppState>, provider_id: String, enabled: bool) -> Result<(), String> {
+    state.database.lock().map_err(|_| "Database lock failed.")?
+        .set_provider_scan_enabled(&provider_id, enabled).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn set_provider_order(state: State<'_, AppState>, provider_ids: Vec<String>) -> Result<(), String> {
+    state.database.lock().map_err(|_| "Database lock failed.")?
+        .set_provider_order(&provider_ids).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn clear_addon_provider(state: State<'_, AppState>, folder_id: String) -> Result<(), String> {
+    state.database.lock().map_err(|_| "Database lock failed.")?
+        .clear_addon_provider(&folder_id).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -233,10 +269,12 @@ fn main() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .manage(AppState {
-            database: Mutex::new(database),
+            database: Arc::new(Mutex::new(database)),
             backup_directory: application_paths.backup_directory,
             providers: Arc::new(providers),
+            provider_scan: Arc::new(Mutex::new(())),
         })
         .invoke_handler(tauri::generate_handler![
             list_installations,
@@ -258,6 +296,10 @@ fn main() {
             set_curseforge_api_key,
             search_remote_addons,
             list_remote_releases,
+            list_providers,
+            set_provider_order,
+            set_provider_scan_enabled,
+            clear_addon_provider,
         ])
         .run(tauri::generate_context!())
         .expect("error while running the application");
